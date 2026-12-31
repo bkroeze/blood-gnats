@@ -13,7 +13,7 @@ priv fn js_decode_stream_response(body: str, op: str) -> JsStreamInfo fails { Er
         .Err(e) => fail Error.Js("invalid JetStream ${op} response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     JsStreamInfo { config: resp.config, created: resp.created, state: resp.state }
 }
@@ -64,7 +64,7 @@ pub fn js_stream_delete(
         .Err(e) => fail Error.Js("invalid JetStream stream delete response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     if !resp.success {
         fail Error.Js("JetStream stream delete did not report success")
@@ -83,7 +83,7 @@ pub fn js_stream_purge(
         .Err(e) => fail Error.Js("invalid JetStream stream purge response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     resp.purged
 }
@@ -94,6 +94,9 @@ pub fn js_stream_purge_filter(
     filter: str,
     timeout_ms: u64,
 ) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if filter.len() == 0 {
+        fail Error.Config("JetStream purge filter must not be empty")
+    }
     let subject = build_js_api_subject(["STREAM", "PURGE", stream.clone()])
     let req = JsStreamPurgeRequest { seq: 0, filter: filter.clone(), keep: 0 }
     let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
@@ -102,7 +105,7 @@ pub fn js_stream_purge_filter(
         .Err(e) => fail Error.Js("invalid JetStream stream purge response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     resp.purged
 }
@@ -112,15 +115,45 @@ pub fn js_stream_list(
     timeout_ms: u64,
 ) -> Vec<JsStreamInfo> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let subject = build_js_api_subject(["STREAM", "LIST"])
-    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
-    let resp = match try { std.json.decode<JsStreamListResponse>(body)? } {
-        .Ok(r) => r,
-        .Err(e) => fail Error.Js("invalid JetStream stream list response: ${std.text.show(e)}"),
+    let out: Vec<JsStreamInfo> = []
+    let offset: u64 = 0
+    let pages: u64 = 0
+    while pages < JS_STREAM_PAGES_MAX {
+        let req = JsStreamPageRequest { offset }
+        let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+        let resp = match try { std.json.decode<JsStreamListResponse>(body)? } {
+            .Ok(r) => r,
+            .Err(e) => fail Error.Js("invalid JetStream stream list response: ${std.text.show(e)}"),
+        }
+        if resp.error is .Some(ae) {
+            fail js_api_error(ae)
+        }
+        let total = resp.total
+        let page_limit = resp.limit
+        let page = match resp.streams {
+            .Some(v) => v,
+            .None => [],
+        }
+        let count = page.len()
+        if count == 0 {
+            break
+        }
+        for item in page {
+            out.push(item.clone())
+        }
+        offset = offset + count
+        pages = pages + 1u64
+        if total > 0 && offset >= total {
+            break
+        }
+        if page_limit > 0 && count < page_limit {
+            break
+        }
+        if total == 0 && page_limit == 0 {
+            break
+        }
     }
-    if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
-    }
-    resp.streams.clone()
+    out
 }
 
 pub fn js_stream_names(
@@ -128,15 +161,45 @@ pub fn js_stream_names(
     timeout_ms: u64,
 ) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let subject = build_js_api_subject(["STREAM", "NAMES"])
-    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
-    let resp = match try { std.json.decode<JsStreamNamesResponse>(body)? } {
-        .Ok(r) => r,
-        .Err(e) => fail Error.Js("invalid JetStream stream names response: ${std.text.show(e)}"),
+    let out: Vec<str> = []
+    let offset: u64 = 0
+    let pages: u64 = 0
+    while pages < JS_STREAM_PAGES_MAX {
+        let req = JsStreamPageRequest { offset }
+        let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+        let resp = match try { std.json.decode<JsStreamNamesResponse>(body)? } {
+            .Ok(r) => r,
+            .Err(e) => fail Error.Js("invalid JetStream stream names response: ${std.text.show(e)}"),
+        }
+        if resp.error is .Some(ae) {
+            fail js_api_error(ae)
+        }
+        let total = resp.total
+        let page_limit = resp.limit
+        let page = match resp.streams {
+            .Some(v) => v,
+            .None => [],
+        }
+        let count = page.len()
+        if count == 0 {
+            break
+        }
+        for item in page {
+            out.push(item.clone())
+        }
+        offset = offset + count
+        pages = pages + 1u64
+        if total > 0 && offset >= total {
+            break
+        }
+        if page_limit > 0 && count < page_limit {
+            break
+        }
+        if total == 0 && page_limit == 0 {
+            break
+        }
     }
-    if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
-    }
-    resp.streams.clone()
+    out
 }
 
 priv fn js_decode_stored_msg(
@@ -179,11 +242,11 @@ pub fn js_stream_get_msg(
         .Err(e) => fail Error.Js("invalid JetStream get_msg response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     match resp.message {
         .Some(m) => js_decode_stored_msg(m)?,
-        .None => fail Error.Js("JetStream message not found"),
+        .None => fail js_api_error(JsApiError { code: 404, err_code: 10037, description: "message not found" }),
     }
 }
 
@@ -201,11 +264,11 @@ pub fn js_stream_get_last_msg(
         .Err(e) => fail Error.Js("invalid JetStream get_last_msg response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     match resp.message {
         .Some(m) => js_decode_stored_msg(m)?,
-        .None => fail Error.Js("JetStream message not found"),
+        .None => fail js_api_error(JsApiError { code: 404, err_code: 10037, description: "message not found" }),
     }
 }
 
@@ -223,7 +286,7 @@ pub fn js_stream_delete_msg(
         .Err(e) => fail Error.Js("invalid JetStream delete_msg response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     if !resp.success {
         fail Error.Js("JetStream delete_msg did not report success")

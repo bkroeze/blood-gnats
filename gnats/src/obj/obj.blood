@@ -256,11 +256,11 @@ pub fn obj_info(
                 .Err(e) => fail Error.Js("invalid object metadata JSON: ${std.text.show(e)}"),
             }
         }
-        .Err(Error.Js(m)) => {
-            if m.contains("not found") || m.contains("404") || m.contains("no message") {
+        .Err(Error.JsApi { code, err_code, description }) => {
+            if err_code == 10037 {
                 fail Error.NotFound("object ${name} not found")
             }
-            fail Error.Js(m)
+            fail Error.JsApi { code, err_code, description }
         }
         .Err(e) => fail e,
     }

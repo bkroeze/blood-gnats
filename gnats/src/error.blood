@@ -17,5 +17,6 @@ pub enum Error {
     Unsupported(str),
     ReconnectExhausted,
     Js(str),
+    JsApi { code: i64, err_code: i64, description: str },
     NotFound(str),
 }

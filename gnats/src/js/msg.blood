@@ -25,28 +25,79 @@ pub fn JsMessage.is_no_messages(m: JsMessage) -> bool {
     m.status_code == 404
 }
 
-priv fn js_parse_u64_token(s: str) -> u64 {
-    std.num.parse_u64(s) ?? 0
+priv struct JsAckMeta {
+    stream: str,
+    consumer: str,
+    delivered: u64,
+    stream_seq: u64,
+    consumer_seq: u64,
+    timestamp_ns: u64,
+    num_pending: u64,
 }
 
-priv fn js_parse_ack_metadata(reply: str) -> (str, str, u64, u64, u64, u64, u64) {
+priv fn js_parse_u64_token(s: str) -> Option<u64> {
+    let v = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn js_parse_ack_metadata(reply: str) -> Option<JsAckMeta> {
     let parts = reply.split(".")
     if parts.len() < 9 {
-        return ("", "", 0, 0, 0, 0, 0)
+        return .None
     }
-    let base = parts.len() - 7
-    let stream = parts[base].clone()
-    let consumer = parts[base + 1].clone()
-    let delivered = js_parse_u64_token(parts[base + 2])
-    let stream_seq = js_parse_u64_token(parts[base + 3])
-    let consumer_seq = js_parse_u64_token(parts[base + 4])
-    let ts = js_parse_u64_token(parts[base + 5])
-    let pending = js_parse_u64_token(parts[base + 6])
-    (stream, consumer, delivered, stream_seq, consumer_seq, ts, pending)
+    if parts[0] != "$$JS" || parts[1] != "ACK" {
+        return .None
+    }
+    // Legacy replies carry stream at index 2; ADR-37 inserts domain/account before it.
+    // Front-index the known prefix so optional trailing tokens do not shift fields.
+    let base: u64 = if parts.len() >= 11u64 { 4u64 } else { 2u64 }
+    let delivered = match js_parse_u64_token(parts[base + 2u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stream_seq = match js_parse_u64_token(parts[base + 3u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let consumer_seq = match js_parse_u64_token(parts[base + 4u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ts = match js_parse_u64_token(parts[base + 5u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pending = match js_parse_u64_token(parts[base + 6u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(JsAckMeta {
+        stream: parts[base].clone(),
+        consumer: parts[base + 1u64].clone(),
+        delivered,
+        stream_seq,
+        consumer_seq,
+        timestamp_ns: ts,
+        num_pending: pending,
+    })
 }
 
 pub fn JsMessage.from_msg(m: Msg) -> JsMessage {
-    let (stream, consumer, delivered, stream_seq, consumer_seq, ts, pending) = js_parse_ack_metadata(m.reply)
+    let meta = match js_parse_ack_metadata(m.reply) {
+        .Some(a) => a,
+        .None => JsAckMeta {
+            stream: "",
+            consumer: "",
+            delivered: 0,
+            stream_seq: 0,
+            consumer_seq: 0,
+            timestamp_ns: 0,
+            num_pending: 0,
+        },
+    }
     JsMessage {
         subject: m.subject.clone(),
         reply: m.reply.clone(),
@@ -54,13 +105,13 @@ pub fn JsMessage.from_msg(m: Msg) -> JsMessage {
         headers: m.headers.clone(),
         status_code: m.status_code,
         status_desc: m.status_desc.clone(),
-        stream,
-        consumer,
-        num_delivered: delivered,
-        stream_seq,
-        consumer_seq,
-        timestamp_ns: ts,
-        num_pending: pending,
+        stream: meta.stream,
+        consumer: meta.consumer,
+        num_delivered: meta.delivered,
+        stream_seq: meta.stream_seq,
+        consumer_seq: meta.consumer_seq,
+        timestamp_ns: meta.timestamp_ns,
+        num_pending: meta.num_pending,
     }
 }
 

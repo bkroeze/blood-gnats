@@ -151,7 +151,20 @@ test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
         let gone = try { kv_bucket_bind(mut c, "TESTKV", 3000)? }
         match gone {
             .Ok(_) => assert false,
-            .Err(_) => (),
+            .Err(Error.JsApi { code, err_code, .. }) => {
+                assert code == 404
+                assert err_code == 10059
+            }
+            .Err(_) => assert false,
+        }
+        let ghost = KvBucket { name: "TESTKV", stream: "KV_TESTKV", prefix: "$$KV.TESTKV.", history: 4 }
+        let ghost_res: Result<Option<KvEntry>, Error> = try { KvBucket.get(mut c, ghost, "alpha", 3000)? }
+        match ghost_res {
+            .Err(Error.JsApi { code, err_code, .. }) => {
+                assert code == 404
+                assert err_code == 10059
+            }
+            _ => assert false,
         }
     }
 }

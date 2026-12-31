@@ -204,7 +204,7 @@ pub fn js_consumer_create(
         .Err(e) => fail Error.Js("invalid JetStream consumer create response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     js_consumer_response_info(move resp)
 }
@@ -231,7 +231,7 @@ pub fn js_consumer_info(
         .Err(e) => fail Error.Js("invalid JetStream consumer info response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     js_consumer_response_info(move resp)
 }
@@ -249,7 +249,7 @@ pub fn js_consumer_delete(
         .Err(e) => fail Error.Js("invalid JetStream consumer delete response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     if !resp.success {
         fail Error.Js("JetStream consumer delete did not report success")

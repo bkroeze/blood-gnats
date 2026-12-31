@@ -38,7 +38,7 @@ priv fn js_parse_pub_ack(body: str) -> JsPubAck fails { Error } {
         .Err(e) => fail Error.Js("invalid JetStream publish ack: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     if resp.stream.len() == 0 {
         fail Error.Js("JetStream publish ack missing stream")

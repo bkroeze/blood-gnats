@@ -340,11 +340,11 @@ pub fn KvBucket.get(
             }
             .Some(e)
         }
-        .Err(Error.Js(m)) => {
-            if m.contains("not found") || m.contains("404") || m.contains("no message") {
+        .Err(Error.JsApi { code, err_code, description }) => {
+            if err_code == 10037 {
                 return .None
             }
-            fail Error.Js(m)
+            fail Error.JsApi { code, err_code, description }
         }
         .Err(e) => fail e,
     }
@@ -372,11 +372,11 @@ pub fn KvBucket.get_revision(
             }
             .Some(e)
         }
-        .Err(Error.Js(m)) => {
-            if m.contains("not found") || m.contains("404") || m.contains("no message") {
+        .Err(Error.JsApi { code, err_code, description }) => {
+            if err_code == 10037 {
                 return .None
             }
-            fail Error.Js(m)
+            fail Error.JsApi { code, err_code, description }
         }
         .Err(e) => fail e,
     }

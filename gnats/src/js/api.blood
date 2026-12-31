@@ -2,6 +2,7 @@
 namespace gnats
 
 pub const JS_API_PREFIX: str = "$$JS.API."
+pub const JS_STREAM_PAGES_MAX: u64 = 64u64
 
 @derive(std.Json, Eq, Show)
 pub struct JsApiError {
@@ -16,6 +17,23 @@ pub fn JsApiError.message(e: JsApiError) -> str {
     } else {
         "JetStream error ${e.code}/${e.err_code}"
     }
+}
+
+pub fn js_api_error(e: JsApiError) -> Error {
+    Error.JsApi { code: e.code, err_code: e.err_code, description: e.description.clone() }
+}
+
+@derive(std.Json, Eq, Show)
+struct JsApiErrorEnvelope {
+    pub error: Option<JsApiError> = .None,
+}
+
+priv fn js_api_envelope_error(body: str) -> Option<JsApiError> {
+    let env = match try { std.json.decode<JsApiErrorEnvelope>(body)? } {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    env.error
 }
 
 @derive(std.Json, Eq, Show)
@@ -188,9 +206,14 @@ struct JsStreamPurgeResponse {
     pub error: Option<JsApiError> = .None,
 }
 
+@derive(Copy, std.Json, Eq, Show)
+struct JsStreamPageRequest {
+    pub offset: u64 = 0,
+}
+
 @derive(std.Json, Eq, Show)
 struct JsStreamListResponse {
-    pub streams: Vec<JsStreamInfo> = [],
+    pub streams: Option<Vec<JsStreamInfo>> = .None,
     pub total: u64 = 0,
     pub offset: u64 = 0,
     pub limit: u64 = 0,
@@ -199,7 +222,10 @@ struct JsStreamListResponse {
 
 @derive(std.Json, Eq, Show)
 struct JsStreamNamesResponse {
-    pub streams: Vec<str> = [],
+    pub streams: Option<Vec<str>> = .None,
+    pub total: u64 = 0,
+    pub offset: u64 = 0,
+    pub limit: u64 = 0,
     pub error: Option<JsApiError> = .None,
 }
 
@@ -287,7 +313,12 @@ pub fn js_api_request(
             if m.status_code == STATUS_NO_RESPONDERS {
                 fail Error.Js("JetStream is not enabled or no responders")
             }
-            std.text.from_utf8_lossy(m.payload.view_of())
+            let body = std.text.from_utf8_lossy(m.payload.view_of())
+            match js_api_envelope_error(body) {
+                .Some(ae) => fail js_api_error(ae),
+                .None => (),
+            }
+            body
         }
         .Err(Error.NoResponders) => fail Error.Js("JetStream is not enabled (no responders)"),
         .Err(e) => fail e,
@@ -304,7 +335,7 @@ pub fn js_account_info(
         .Err(e) => fail Error.Js("invalid JetStream account info response: ${std.text.show(e)}"),
     }
     if resp.error is .Some(ae) {
-        fail Error.Js(JsApiError.message(ae))
+        fail js_api_error(ae)
     }
     JsAccountInfo {
         memory: resp.memory,

@@ -75,6 +75,11 @@ test "JetStream account info and stream CRUD" {
         let after_del = js_stream_info(mut c, "JS1", 3000)?
         assert after_del.state.messages == 2
 
+        let bad_purge: Result<u64, Error> = try { js_stream_purge_filter(mut c, "JS1", "", 3000)? }
+        match bad_purge {
+            .Err(Error.Config(_)) => assert true,
+            _ => assert false,
+        }
         let purged = js_stream_purge(mut c, "JS1", 3000)?
         assert purged == 2
         let after_purge = js_stream_info(mut c, "JS1", 3000)?
@@ -83,7 +88,10 @@ test "JetStream account info and stream CRUD" {
         js_stream_delete(mut c, "JS1", 3000)?
         let missing: Result<JsStreamInfo, Error> = try { js_stream_info(mut c, "JS1", 3000)? }
         match missing {
-            .Err(Error.Js(_)) => assert true,
+            .Err(Error.JsApi { code, err_code, .. }) => {
+                assert code == 404
+                assert err_code == 10059
+            }
             _ => assert false,
         }
     }
@@ -123,14 +131,20 @@ test "JetStream sync and async publish with dedup and expected headers" {
         wrong_stream.add(JS_EXPECTED_STREAM_HDR, "WRONG")
         let bad1: Result<JsPubAck, Error> = try { js_publish(mut c, "pub.x", b"no", wrong_stream, 3000)? }
         match bad1 {
-            .Err(Error.Js(_)) => assert true,
+            .Err(Error.JsApi { code, err_code, .. }) => {
+                assert code == 400
+                assert err_code > 0
+            }
             _ => assert false,
         }
         let wrong_seq = Headers.new()
         wrong_seq.add(JS_EXPECTED_LAST_SEQ_HDR, "99")
         let bad2: Result<JsPubAck, Error> = try { js_publish(mut c, "pub.x", b"no", wrong_seq, 3000)? }
         match bad2 {
-            .Err(Error.Js(_)) => assert true,
+            .Err(Error.JsApi { code, err_code, .. }) => {
+                assert code == 400
+                assert err_code > 0
+            }
             _ => assert false,
         }
 
@@ -159,7 +173,7 @@ test "JetStream sync and async publish with dedup and expected headers" {
         let _ = js_async_publish(mut p2, mut c, "pub.x", b"bad", bad_async_hdr, 3000)?
         let rejected: Result<Vec<JsPubAck>, Error> = try { js_async_wait_all(mut c, mut p2, 3000)? }
         match rejected {
-            .Err(Error.Js(_)) => assert true,
+            .Err(Error.JsApi { err_code, .. }) => assert err_code > 0,
             _ => assert false,
         }
         assert p2.pending_count() == 0
@@ -352,6 +366,83 @@ test "JetStream pull, push, ordered consumers and ack lifecycle" {
 
         js_consumer_delete(mut c, "JSCONS", "pull1", 3000)?
     }
+}
+
+
+test "empty JetStream account listings decode null streams and succeed" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-js-empty")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+        assert js_stream_list(mut c, 3000)?.len() == 0
+        assert js_stream_names(mut c, 3000)?.len() == 0
+        assert kv_bucket_names(mut c, 3000)?.len() == 0
+        assert obj_bucket_names(mut c, 3000)?.len() == 0
+    }
+}
+
+test "JS ACK metadata parses legacy and ADR-37 replies without silent defaults" {
+    let legacy = Msg {
+        subject: "s",
+        reply: "$$JS.ACK.STREAM.CONS.1.10.2.1234567890.3",
+        payload: [],
+        headers: Headers.new(),
+        status_code: 0,
+        status_desc: "",
+    }
+    let jm = JsMessage.from_msg(legacy)
+    assert jm.stream == "STREAM"
+    assert jm.consumer == "CONS"
+    assert jm.num_delivered == 1
+    assert jm.stream_seq == 10
+    assert jm.consumer_seq == 2
+    assert jm.timestamp_ns == 1234567890
+    assert jm.num_pending == 3
+
+    let adr = Msg {
+        subject: "s",
+        reply: "$$JS.ACK.DOMAIN.ACCHASH.STREAM.CONS.7.42.9.987654321.4.trailing",
+        payload: [],
+        headers: Headers.new(),
+        status_code: 0,
+        status_desc: "",
+    }
+    let j2 = JsMessage.from_msg(adr)
+    assert j2.stream == "STREAM"
+    assert j2.consumer == "CONS"
+    assert j2.num_delivered == 7
+    assert j2.stream_seq == 42
+    assert j2.consumer_seq == 9
+    assert j2.timestamp_ns == 987654321
+    assert j2.num_pending == 4
+
+    let malformed = Msg {
+        subject: "s",
+        reply: "$$JS.ACK.STREAM.CONS.bad.10.2.1.3",
+        payload: [],
+        headers: Headers.new(),
+        status_code: 0,
+        status_desc: "",
+    }
+    let jb = JsMessage.from_msg(malformed)
+    assert jb.stream == ""
+    assert jb.stream_seq == 0
+
+    let wrong_prefix = Msg {
+        subject: "s",
+        reply: "$$OTHER.ACK.STREAM.CONS.1.10.2.1.3",
+        payload: [],
+        headers: Headers.new(),
+        status_code: 0,
+        status_desc: "",
+    }
+    let jw = JsMessage.from_msg(wrong_prefix)
+    assert jw.stream == "" && jw.consumer == ""
 }
 
 test "subscription teardown returns Conn subscription count to baseline" {
