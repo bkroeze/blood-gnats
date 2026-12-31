@@ -151,6 +151,57 @@ test "JetStream sync and async publish with dedup and expected headers" {
         assert js_async_publisher(4).pending_count() == 0
         let final = js_stream_info(mut c, "JSPUB", 3000)?
         assert final.state.messages == 12
+
+        // A rejected async ack frees its pending slot and the publisher recovers.
+        let p2 = js_async_publisher(4)
+        let bad_async_hdr = Headers.new()
+        bad_async_hdr.add(JS_EXPECTED_LAST_SEQ_HDR, "99")
+        let _ = js_async_publish(mut p2, mut c, "pub.x", b"bad", bad_async_hdr, 3000)?
+        let rejected: Result<Vec<JsPubAck>, Error> = try { js_async_wait_all(mut c, mut p2, 3000)? }
+        match rejected {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+        assert p2.pending_count() == 0
+        let ok_ack = js_async_publish(mut p2, mut c, "pub.x", b"ok", Headers.new(), 3000)?
+        match ok_ack {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        let recovered = js_async_wait_all(mut c, mut p2, 5000)?
+        assert recovered.len() == 1
+
+        // 503 no-responders is surfaced explicitly instead of as a JSON parse failure.
+        let p3 = js_async_publisher(4)
+        let _ = js_async_publish(mut p3, mut c, "nowhere.x", b"x", Headers.new(), 3000)?
+        let noresp: Result<Vec<JsPubAck>, Error> = try { js_async_wait_all(mut c, mut p3, 3000)? }
+        match noresp {
+            .Err(Error.Js(msg)) => assert msg.contains("503"),
+            _ => assert false,
+        }
+        assert p3.pending_count() == 0
+
+        // Sync Stream/KV calls interleaved with in-flight async publishes keep every ack.
+        let kvcfg = KvConfig.new("ASYNCKV").history_count(1).max_bytes_count(1048576).storage_kind("memory")
+        let kb = kv_bucket_create(mut c, kvcfg, 3000)?
+        let p4 = js_async_publisher(8)
+        let _ = js_async_publish(mut p4, mut c, "pub.x", b"i1", Headers.new(), 3000)?
+        let _ = js_async_publish(mut p4, mut c, "pub.x", b"i2", Headers.new(), 3000)?
+        let _ = js_async_publish(mut p4, mut c, "pub.x", b"i3", Headers.new(), 3000)?
+        let _ = js_stream_info(mut c, "JSPUB", 3000)?
+        let _sync_ack = js_publish(mut c, "pub.x", b"interleaved", Headers.new(), 3000)?
+        let _ = KvBucket.put(mut c, kb, "key", b"value", 3000)?
+        let interleaved = js_async_wait_all(mut c, mut p4, 5000)?
+        assert interleaved.len() == 3
+
+        // Two async publishers on one connection do not consume each other's replies.
+        let p5 = js_async_publisher(4)
+        let p6 = js_async_publisher(4)
+        let _ = js_async_publish(mut p5, mut c, "pub.x", b"p5", Headers.new(), 3000)?
+        let _ = js_async_publish(mut p6, mut c, "pub.x", b"p6", Headers.new(), 3000)?
+        let a5 = js_async_wait_all(mut c, mut p5, 5000)?
+        let a6 = js_async_wait_all(mut c, mut p6, 5000)?
+        assert a5.len() == 1 && a6.len() == 1
     }
 }
 

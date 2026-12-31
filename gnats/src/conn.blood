@@ -6,6 +6,11 @@ pub const GNATS_VERSION: str = "0.1.0"
 pub const MAX_PAYLOAD_BYTES_MAX: u64 = 64u64 * 1024u64 * 1024u64
 pub const SERVERS_MAX: u64 = 32u64
 
+priv struct ReplyRoute {
+    subject: str,
+    channel: std.sync.Channel<Msg>,
+}
+
 /// Server INFO payload fields needed by the client.
 pub struct ServerInfo {
     pub server_id: str,
@@ -56,7 +61,7 @@ pub linear struct Conn {
     priv server_idx: u64,
     priv nuid: Nuid,
     priv inbox_prefix: str,
-    priv inbox: std.sync.Channel<Msg>,
+    priv replies: Vec<ReplyRoute>,
     priv inbox_seq: u64,
     priv subs: Vec<SubEntry>,
     priv sub_slots: Vec<u64>,
@@ -557,10 +562,13 @@ priv fn conn_set_sub_slot(mut c: Conn, sid: u64, index: u64) {
 
 priv fn conn_deliver(mut c: Conn, sid: u64, move msg: Msg) {
     if sid == MUX_SID {
-        match c.inbox.try_send(move msg) {
-            .Ok(_) => (),
-            .Err(.Full { .. }) => c.dropped = c.dropped + 1,
-            .Err(.Closed { .. }) => (),
+        match conn_reply_find(c, msg.subject) {
+            .Some(at) => match c.replies[at].channel.try_send(move msg) {
+                .Ok(_) => (),
+                .Err(.Full { .. }) => c.dropped = c.dropped + 1,
+                .Err(.Closed { .. }) => (),
+            },
+            .None => c.dropped = c.dropped + 1,
         }
         return
     }
@@ -808,7 +816,6 @@ pub fn connect(
             fail err
         }
     }
-    let inbox_cap = opts.sub_channel_cap
     let c = Conn {
         transport,
         poll,
@@ -822,7 +829,7 @@ pub fn connect(
         server_idx,
         nuid,
         inbox_prefix,
-        inbox: std.sync.Channel.new<Msg>(inbox_cap),
+        replies: [],
         inbox_seq: 0,
         subs: [],
         sub_slots: [],
@@ -1113,12 +1120,11 @@ pub fn Conn.drain(move c: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std
     }
 }
 
-/// Closes the connection, releasing subscriptions, socket, poller, and inbox channel.
+/// Closes the connection, releasing subscriptions, replies, socket, and poller.
 pub fn Conn.close(move c: Conn) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
-    let Conn { transport, poll, subs, inbox, .. } = move c
+    let Conn { transport, poll, subs, replies, .. } = move c
     conn_release_subs(move subs)
-    std.sync.Channel.close(inbox)
-    std.sync.Channel.release(move inbox)
+    conn_release_replies(move replies)
     std.sys.Poll.close(mut poll) ?? ()
     Transport.close(move transport)
 }
