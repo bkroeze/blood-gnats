@@ -301,3 +301,147 @@ test "CLI refuses deferred mTLS client cert flags" {
         }
     }
 }
+
+priv fn cli_micro_server_task(url: str, ready: std.sync.Channel<u64>) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let sc: Result<gnats.Conn, gnats.Error> = try { gnats.connect(url, gnats.Options.default())? }
+    let c = match move sc {
+        .Ok(v) => v,
+        .Err(_) => return 1u64,
+    }
+    let svc_res: Result<gnats.MicroService, gnats.Error> = try {
+        let s = gnats.MicroService.new("CliSvc", "0.1.0", "cli micro test")?
+        s.add_endpoint("ping", "cli.micro.ping", "")?
+        s
+    }
+    let svc = match move svc_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            gnats.Conn.close(move c)
+            return 2u64
+        }
+    }
+    let srv_res: Result<gnats.MicroServer, gnats.Error> = try { gnats.micro_serve(mut c, svc, 1000)? }
+    let srv = match move srv_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            gnats.Conn.close(move c)
+            return 3u64
+        }
+    }
+    ready.send(1)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        match try { gnats.MicroServer.serve_one(mut srv, mut c, 30)? } {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+    gnats.MicroServer.close(move srv)
+    gnats.Conn.close(move c)
+    0u64
+}
+
+test "CLI stream, consumer, kv, and obj commands against JetStream" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.test.TempDir.with_prefix("gnats-cli-js")?
+            defer tmp.close_quiet()
+            let store = std.text.concat(tmp.path(), "/store")
+            std.sys.Fs.create_dir(store)?
+            let (port, child) = cli_start_server(["-js", "-sd", store])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "stream", "create", "CLIS", "--subjects", "cli.js.>", "--storage", "memory"]) == 0
+            assert cap_out().contains("\"name\":\"CLIS\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "stream", "names"]) == 0
+            assert cap_out().contains("CLIS")
+
+            assert run_with(["-s", url.clone(), "pub", "cli.js.a", "hello-js"]) == 0
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "consumer", "create", "--stream", "CLIS", "--consumer", "C1", "--filter", "cli.js.>"]) == 0
+            assert cap_out().contains("\"name\":\"C1\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "consumer", "next", "--stream", "CLIS", "--consumer", "C1", "--batch", "1"]) == 0
+            assert cap_out().contains("hello-js")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "stream", "purge", "CLIS"]) == 0
+            assert cap_out().contains("purged")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "stream", "delete", "CLIS"]) == 0
+            assert cap_out().contains("deleted stream CLIS")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "create-bucket", "CLIKV", "--storage", "memory", "--history", "3"]) == 0
+            assert cap_out().contains("\"bucket\":\"CLIKV\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "put", "CLIKV", "k1", "v1"]) == 0
+            assert cap_out().contains("revision=1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "get", "CLIKV", "k1"]) == 0
+            assert cap_out().contains("v1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "update", "CLIKV", "k1", "v2", "--revision", "1"]) == 0
+            assert cap_out().contains("revision=2")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "history", "CLIKV", "k1"]) == 0
+            assert cap_out().contains("value=v1") && cap_out().contains("value=v2")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "keys", "CLIKV"]) == 0
+            assert cap_out().contains("k1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "delete", "CLIKV", "k1"]) == 0
+            assert cap_out().contains("revision=3")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "kv", "get", "CLIKV", "k1"]) == 1
+            assert cap_err().contains("key not found")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "create-bucket", "CLIOBJ", "--storage", "memory"]) == 0
+            assert cap_out().contains("\"bucket\":\"CLIOBJ\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "put", "CLIOBJ", "o1", "object-data", "--chunk-size", "4"]) == 0
+            assert cap_out().contains("\"chunks\":3")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "get", "CLIOBJ", "o1"]) == 0
+            assert cap_out() == "object-data"
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "list", "CLIOBJ"]) == 0
+            assert cap_out().contains("\"name\":\"o1\"")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "delete", "CLIOBJ", "o1"]) == 0
+            assert cap_out().contains("deleted object o1")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_with(["-s", url.clone(), "obj", "seal", "CLIOBJ"]) == 0
+            assert cap_out().contains("sealed object bucket CLIOBJ")
+        }
+    }
+}
+
+test "CLI micro ping discovers a live service" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server([])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+            let ready = std.sync.Channel.new<u64>(1)
+            let status: u64 = scope {
+                let t = fork { cli_micro_server_task(url.clone(), ready) }
+                match ready.recv_timeout(3_000_000_000) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                std.sys.Stdio.Capture.clear_stdout()
+                let rc = run_with(["-s", url.clone(), "micro", "ping", "--service", "CliSvc", "--collect-ms", "300"])
+                let joined: u64 = std.tasks.Task.join(move t).ok() ?? 9u64
+                if rc == 0 && joined == 0 { 0u64 } else { 1u64 + joined }
+            }
+            std.sync.Channel.release(move ready)
+            assert status == 0
+            assert cap_out().contains("\"name\":\"CliSvc\"")
+            assert cap_out().contains("io.nats.micro.v1.ping_response")
+        }
+    }
+}

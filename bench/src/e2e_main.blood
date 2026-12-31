@@ -1,5 +1,5 @@
 /// Blood E2E benchmark runner against a local nats-server.
-/// Modes: pub, pub_headers, pubsub, req.
+/// Modes: pub, pub_headers, pubsub, req, js_pub, js_pub_async, js_fetch.
 namespace bench
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
@@ -392,6 +392,120 @@ priv fn e2e_do_req(url: str, subject: str, size: u64, count: u64, warmup: u64) n
     }
 }
 
+priv fn e2e_setup_js(mut c: gnats.Conn, subject: str) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { gnats.Error } {
+    let del_res: Result<(), gnats.Error> = try { gnats.js_stream_delete(mut c, "BENCH_JS", 3000)? }
+    match move del_res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let cfg = gnats.JsStreamConfig.new("BENCH_JS", [subject.clone()]).memory()
+    let create_res: Result<gnats.JsStreamInfo, gnats.Error> = try { gnats.js_stream_create(mut c, cfg, 3000)? }
+    match move create_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn e2e_do_js_pub(url: str, subject: str, size: u64, count: u64, warmup: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { gnats.Error } {
+    let payload = e2e_payload(size)
+    let conn = e2e_connect(url, 0)?
+    defer gnats.Conn.close(move conn)
+    e2e_setup_js(mut conn, subject)?
+    let w: u64 = 0
+    while w < warmup {
+        let wr: Result<gnats.JsPubAck, gnats.Error> = try { gnats.js_publish(mut conn, subject, payload.view_of(), gnats.Headers.new(), 5000)? }
+        match move wr { .Ok(_) => (), .Err(e) => fail e }
+        w = w + 1
+    }
+    let start = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < count {
+        let pr: Result<gnats.JsPubAck, gnats.Error> = try { gnats.js_publish(mut conn, subject, payload.view_of(), gnats.Headers.new(), 5000)? }
+        match move pr { .Ok(_) => (), .Err(e) => fail e }
+        i = i + 1
+    }
+    let elapsed = std.sys.Clock.now() - start
+    let mps = if elapsed > 0 { std.u64.saturating_mul(count, 1_000_000_000) / elapsed } else { 0 }
+    let total_bytes = std.u64.saturating_mul(count, size)
+    let bps = if elapsed > 0 { std.u64.saturating_mul(total_bytes, 1_000_000_000) / elapsed } else { 0 }
+    e2e_emit("lang=blood mode=js_pub size=${size} count=${count} elapsed_ns=${elapsed} msgs_per_sec=${mps} bytes_per_sec=${bps}")
+}
+
+priv fn e2e_do_js_pub_async(url: str, subject: str, size: u64, count: u64, warmup: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { gnats.Error } {
+    let payload = e2e_payload(size)
+    let conn = e2e_connect(url, 0)?
+    defer gnats.Conn.close(move conn)
+    e2e_setup_js(mut conn, subject)?
+    let w: u64 = 0
+    while w < warmup {
+        let wr: Result<gnats.JsPubAck, gnats.Error> = try { gnats.js_publish(mut conn, subject, payload.view_of(), gnats.Headers.new(), 5000)? }
+        match move wr { .Ok(_) => (), .Err(e) => fail e }
+        w = w + 1
+    }
+    let ap = gnats.js_async_publisher(128)
+    let start = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < count {
+        let pr: Result<Option<gnats.JsPubAck>, gnats.Error> = try { gnats.js_async_publish(mut ap, mut conn, subject, payload.view_of(), gnats.Headers.new(), 5000)? }
+        match move pr { .Ok(_) => (), .Err(e) => fail e }
+        i = i + 1
+    }
+    let ar: Result<Vec<gnats.JsPubAck>, gnats.Error> = try { gnats.js_async_wait_all(mut conn, mut ap, 15000)? }
+    match move ar {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    let elapsed = std.sys.Clock.now() - start
+    let mps = if elapsed > 0 { std.u64.saturating_mul(count, 1_000_000_000) / elapsed } else { 0 }
+    let total_bytes = std.u64.saturating_mul(count, size)
+    let bps = if elapsed > 0 { std.u64.saturating_mul(total_bytes, 1_000_000_000) / elapsed } else { 0 }
+    e2e_emit("lang=blood mode=js_pub_async size=${size} count=${count} elapsed_ns=${elapsed} msgs_per_sec=${mps} bytes_per_sec=${bps}")
+}
+
+priv fn e2e_do_js_fetch(url: str, subject: str, size: u64, count: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { gnats.Error } {
+    let payload = e2e_payload(size)
+    let conn = e2e_connect(url, 0)?
+    defer gnats.Conn.close(move conn)
+    e2e_setup_js(mut conn, subject)?
+    let pre = gnats.js_async_publisher(128)
+    let i: u64 = 0
+    while i < count {
+        let pr: Result<Option<gnats.JsPubAck>, gnats.Error> = try { gnats.js_async_publish(mut pre, mut conn, subject, payload.view_of(), gnats.Headers.new(), 5000)? }
+        match move pr { .Ok(_) => (), .Err(e) => fail e }
+        i = i + 1
+    }
+    let par: Result<Vec<gnats.JsPubAck>, gnats.Error> = try { gnats.js_async_wait_all(mut conn, mut pre, 15000)? }
+    match move par { .Ok(_) => (), .Err(e) => fail e }
+
+    let ccfg = gnats.JsConsumerConfig.durable("BENCH").filter(subject.clone()).ack_policy_kind("explicit")
+    let cr: Result<gnats.JsConsumerInfo, gnats.Error> = try { gnats.js_consumer_create(mut conn, "BENCH_JS", ccfg, 5000)? }
+    match move cr { .Ok(_) => (), .Err(e) => fail e }
+
+    let start = std.sys.Clock.now()
+    let got: u64 = 0
+    while got < count {
+        let remaining = count - got
+        let batch = if remaining > 256 { 256 } else { remaining }
+        let fr: Result<Vec<gnats.JsMessage>, gnats.Error> = try { gnats.js_pull_fetch(mut conn, "BENCH_JS", "BENCH", batch, 5000, 10000)? }
+        let msgs = match move fr { .Ok(v) => v, .Err(e) => fail e }
+        if msgs.len() == 0 {
+            fail gnats.Error.Timeout("JetStream fetch returned no messages")
+        }
+        for m in msgs {
+            let ackr: Result<(), gnats.Error> = try { m.ack_async(mut conn)? }
+            match move ackr { .Ok(_) => (), .Err(e) => fail e }
+            got = got + 1
+        }
+    }
+    let flr: Result<(), gnats.Error> = try { gnats.Conn.flush(mut conn)? }
+    match move flr { .Ok(_) => (), .Err(e) => fail e }
+    let elapsed = std.sys.Clock.now() - start
+    let mps = if elapsed > 0 { std.u64.saturating_mul(count, 1_000_000_000) / elapsed } else { 0 }
+    let total_bytes = std.u64.saturating_mul(count, size)
+    let bps = if elapsed > 0 { std.u64.saturating_mul(total_bytes, 1_000_000_000) / elapsed } else { 0 }
+    e2e_emit("lang=blood mode=js_fetch size=${size} count=${count} elapsed_ns=${elapsed} msgs_per_sec=${mps} bytes_per_sec=${bps}")
+}
+
 priv fn run_mode(mode: str, url: str, subject: str, size: u64, count: u64, subs: u64, warmup: u64) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     let result: Result<(), gnats.Error> = if mode == "pub" {
         try { e2e_do_pub(url, subject, size, count, warmup, false)?; ()
@@ -404,6 +518,15 @@ priv fn run_mode(mode: str, url: str, subject: str, size: u64, count: u64, subs:
         }
     } else if mode == "req" {
         try { e2e_do_req(url, subject, size, count, warmup)?; ()
+        }
+    } else if mode == "js_pub" {
+        try { e2e_do_js_pub(url, subject, size, count, warmup)?; ()
+        }
+    } else if mode == "js_pub_async" {
+        try { e2e_do_js_pub_async(url, subject, size, count, warmup)?; ()
+        }
+    } else if mode == "js_fetch" {
+        try { e2e_do_js_fetch(url, subject, size, count)?; ()
         }
     } else {
         .Err(gnats.Error.Config("unknown E2E mode: ${mode}"))

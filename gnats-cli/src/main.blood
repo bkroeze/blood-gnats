@@ -136,6 +136,105 @@ pub struct BenchArgs {
 }
 
 @derive(cli.Command)
+pub struct StreamArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Action: create, info, list, names, delete, purge")
+    action: str,
+    @cli.Command(positional: true, help: "Stream name")
+    stream_name: Option<str>,
+    @cli.Command(help: "Comma-separated subjects for stream create (default <name>.>)")
+    subjects: Option<str>,
+    @cli.Command(help: "Storage backend: file or memory", default: "file")
+    storage: str,
+    @cli.Command(help: "Maximum messages (0 = unlimited)")
+    max_msgs: Option<u64>,
+    @cli.Command(help: "Maximum bytes (0 = unlimited)")
+    max_bytes: Option<u64>,
+    @cli.Command(help: "Stream description")
+    description: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct ConsumerArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Action: create, info, delete, next")
+    action: str,
+    @cli.Command(help: "Stream name")
+    stream: Option<str>,
+    @cli.Command(help: "Consumer/durable name")
+    consumer: Option<str>,
+    @cli.Command(help: "Filter subject")
+    filter: Option<str>,
+    @cli.Command(help: "Push deliver subject")
+    deliver_to: Option<str>,
+    @cli.Command(help: "Ack policy: explicit, none, all", default: "explicit")
+    ack_policy: str,
+    @cli.Command(help: "Deliver policy: all, last, new, by_start_sequence, by_start_time, last_per_subject", default: "all")
+    deliver_policy: str,
+    @cli.Command(help: "Start sequence for by_start_sequence")
+    start_seq: Option<u64>,
+    @cli.Command(help: "Pull batch size for next", default: "1")
+    batch: u64,
+}
+
+@derive(cli.Command)
+pub struct KvArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Action: create-bucket, delete-bucket, status, get, put, add, update, delete, purge, history, keys, buckets, watch")
+    action: str,
+    @cli.Command(positional: true, help: "KV bucket name")
+    bucket: Option<str>,
+    @cli.Command(positional: true, help: "KV key (or watch pattern)")
+    key: Option<str>,
+    @cli.Command(positional: true, help: "Value (use '-' for stdin)")
+    value: Option<str>,
+    @cli.Command(help: "Expected revision for update")
+    revision: Option<u64>,
+    @cli.Command(help: "History depth for create-bucket", default: "1")
+    history: i64,
+    @cli.Command(help: "Bucket description")
+    description: Option<str>,
+    @cli.Command(help: "Storage backend for create-bucket", default: "file")
+    storage: str,
+    @cli.Command(help: "Number of watch updates to print", default: "1")
+    count: u64,
+}
+
+@derive(cli.Command)
+pub struct ObjArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Action: create-bucket, delete-bucket, status, buckets, put, get, info, delete, list, list-all, seal, watch")
+    action: str,
+    @cli.Command(positional: true, help: "Object bucket name")
+    bucket: Option<str>,
+    @cli.Command(positional: true, help: "Object name")
+    object_name: Option<str>,
+    @cli.Command(positional: true, help: "Value (use '-' for stdin)")
+    value: Option<str>,
+    @cli.Command(help: "Chunk size in bytes (0 = default 128KiB)")
+    chunk_size: Option<u64>,
+    @cli.Command(help: "Bucket or object description")
+    description: Option<str>,
+    @cli.Command(help: "Storage backend for create-bucket", default: "file")
+    storage: str,
+    @cli.Command(help: "Number of watch updates to print", default: "1")
+    count: u64,
+}
+
+@derive(cli.Command)
+pub struct MicroArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Action: ping, info, stats")
+    action: str,
+    @cli.Command(help: "Service name (empty = any)")
+    service: Option<str>,
+    @cli.Command(help: "Service instance id")
+    id: Option<str>,
+    @cli.Command(help: "How long to collect replies in milliseconds", default: "500")
+    collect_ms: u64,
+}
+
+@derive(cli.Command)
 pub enum Commands {
     @cli.Command(help: "Publish messages to a subject")
     Pub(PubArgs),
@@ -149,6 +248,16 @@ pub enum Commands {
     Rtt(RttArgs),
     @cli.Command(help: "Benchmark publish throughput or request latency")
     Bench(BenchArgs),
+    @cli.Command(help: "Manage JetStream streams")
+    Stream(StreamArgs),
+    @cli.Command(help: "Manage JetStream consumers and pull messages")
+    Consumer(ConsumerArgs),
+    @cli.Command(help: "Manage Key-Value buckets and keys")
+    Kv(KvArgs),
+    @cli.Command(help: "Manage Object Store buckets and objects")
+    Obj(ObjArgs),
+    @cli.Command(help: "Discover NATS Micro services")
+    Micro(MicroArgs),
 }
 
 @cli.Command(name: "gnats", about: "Blood NATS client CLI", version: "0.1.0")
@@ -557,6 +666,338 @@ priv fn do_bench(a: BenchArgs, root: Common) needs { crypto.Crypto, tls.Tls, std
     }
 }
 
+priv fn need_str(opt: Option<str>, what: str) -> str fails { CliError } {
+    match opt {
+        .Some(v) => v.clone(),
+        .None => fail CliError.Message("missing ${what}"),
+    }
+}
+
+priv fn need_u64(opt: Option<u64>, what: str) -> u64 fails { CliError } {
+    match opt {
+        .Some(v) => v,
+        .None => fail CliError.Message("missing ${what}"),
+    }
+}
+
+priv fn nats_unwrap<T>(move r: Result<T, gnats.Error>) -> T fails { CliError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail CliError.Nats(e),
+    }
+}
+
+priv fn split_subjects(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let b: [u8] = raw
+    while i <= b.len() {
+        if i == b.len() || b[i] == 44 {
+            let part = raw[start..i].trim()
+            if part.len() > 0 {
+                out.push(part.clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn emit_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { CliError } {
+    match try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } {
+        .Ok(_) => (),
+        .Err(e) => fail CliError.Message("failed to write stdout: ${std.text.show(e)}"),
+    }
+}
+
+priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    defer gnats.Conn.close(move conn)
+    let tmo = timeout_ms(common)
+    let action = a.action.trim()
+    if action == "create" {
+        let name = need_str(a.stream_name, "stream name")?
+        let subjects = if a.subjects is .Some(raw) {
+            split_subjects(raw.clone())
+        } else {
+            ["${name}.>"].to_vec()
+        }
+        let cfg0 = gnats.JsStreamConfig.new(name.clone(), subjects).description_text(a.description ?? "").storage_kind(a.storage.clone())
+        let cfg1 = if a.max_msgs is .Some(v) { cfg0.max_msgs(if v == 0 { -1 } else { v.to_i64() }) } else { cfg0 }
+        let cfg = if a.max_bytes is .Some(v) { cfg1.max_bytes(if v == 0 { -1 } else { v.to_i64() }) } else { cfg1 }
+        let info = nats_unwrap(try { gnats.js_stream_create(mut conn, cfg, tmo)? })?
+        emit("${std.json.encode(info)}\n")?
+    } else if action == "info" {
+        let name = need_str(a.stream_name, "stream name")?
+        let info = nats_unwrap(try { gnats.js_stream_info(mut conn, name, tmo)? })?
+        emit("${std.json.encode(info)}\n")?
+    } else if action == "list" {
+        let list = nats_unwrap(try { gnats.js_stream_list(mut conn, tmo)? })?
+        for info in list {
+            emit("${std.json.encode(info)}\n")?
+        }
+    } else if action == "names" {
+        let names = nats_unwrap(try { gnats.js_stream_names(mut conn, tmo)? })?
+        for n in names {
+            emit("${n}\n")?
+        }
+    } else if action == "delete" {
+        let name = need_str(a.stream_name, "stream name")?
+        let _ = nats_unwrap(try { gnats.js_stream_delete(mut conn, name.clone(), tmo)? })?
+        emit("deleted stream ${name}\n")?
+    } else if action == "purge" {
+        let name = need_str(a.stream_name, "stream name")?
+        let purged = nats_unwrap(try { gnats.js_stream_purge(mut conn, name.clone(), tmo)? })?
+        emit("purged ${purged} message(s) from ${name}\n")?
+    } else {
+        fail CliError.Message("unknown stream action: ${a.action}")
+    }
+}
+
+priv fn do_consumer(a: ConsumerArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    defer gnats.Conn.close(move conn)
+    let tmo = timeout_ms(common)
+    let action = a.action.trim()
+    if action == "create" {
+        let stream = need_str(a.stream, "stream name")?
+        let consumer = need_str(a.consumer, "consumer name")?
+        let cfg0 = gnats.JsConsumerConfig.durable(consumer).ack_policy_kind(a.ack_policy.clone()).deliver_policy_kind(a.deliver_policy.clone())
+        let cfg1 = if a.filter is .Some(f) { cfg0.filter(f.clone()) } else { cfg0 }
+        let cfg2 = if a.deliver_to is .Some(d) { cfg1.deliver_to(d.clone()) } else { cfg1 }
+        let cfg = if a.start_seq is .Some(s) { cfg2.start_seq(s) } else { cfg2 }
+        let info = nats_unwrap(try { gnats.js_consumer_create(mut conn, stream, cfg, tmo)? })?
+        emit("${std.json.encode(info)}\n")?
+    } else if action == "info" {
+        let stream = need_str(a.stream, "stream name")?
+        let consumer = need_str(a.consumer, "consumer name")?
+        let info = nats_unwrap(try { gnats.js_consumer_info(mut conn, stream, consumer, tmo)? })?
+        emit("${std.json.encode(info)}\n")?
+    } else if action == "delete" {
+        let stream = need_str(a.stream, "stream name")?
+        let consumer = need_str(a.consumer, "consumer name")?
+        let _ = nats_unwrap(try { gnats.js_consumer_delete(mut conn, stream, consumer.clone(), tmo)? })?
+        emit("deleted consumer ${consumer}\n")?
+    } else if action == "next" {
+        let stream = need_str(a.stream, "stream name")?
+        let consumer = need_str(a.consumer, "consumer name")?
+        let batch = if a.batch == 0 { 1 } else { a.batch }
+        let msgs = nats_unwrap(try { gnats.js_pull_fetch(mut conn, stream, consumer, batch, tmo, tmo)? })?
+        let n = msgs.len()
+        for m in msgs {
+            emit_bytes(m.payload.view_of())?
+            emit("\n")?
+            let _ = nats_unwrap(try { m.ack(mut conn)? })?
+        }
+        emit("fetched ${n} message(s)\n")?
+    } else {
+        fail CliError.Message("unknown consumer action: ${a.action}")
+    }
+}
+
+priv fn kv_entry_line(e: gnats.KvEntry) -> str {
+    "rev=${e.revision} op=${e.operation} key=${e.key} value=${std.text.from_utf8_lossy(e.value.view_of())}"
+}
+
+priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    defer gnats.Conn.close(move conn)
+    let tmo = timeout_ms(common)
+    let action = a.action.trim()
+    if action == "create-bucket" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let cfg0 = gnats.KvConfig.new(bucket.clone()).history_count(a.history).storage_kind(a.storage.clone())
+        let cfg = if a.description is .Some(d) { cfg0.description_text(d.clone()) } else { cfg0 }
+        let _ = nats_unwrap(try { gnats.kv_bucket_create(mut conn, cfg, tmo)? })?
+        let st = nats_unwrap(try { gnats.kv_bucket_status(mut conn, bucket, tmo)? })?
+        emit("${std.json.encode(st)}\n")?
+    } else if action == "delete-bucket" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let _ = nats_unwrap(try { gnats.kv_bucket_delete(mut conn, bucket.clone(), tmo)? })?
+        emit("deleted KV bucket ${bucket}\n")?
+    } else if action == "buckets" {
+        let names = nats_unwrap(try { gnats.kv_bucket_names(mut conn, tmo)? })?
+        for n in names {
+            emit("${n}\n")?
+        }
+    } else if action == "status" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let st = nats_unwrap(try { gnats.kv_bucket_status(mut conn, bucket, tmo)? })?
+        emit("${std.json.encode(st)}\n")?
+    } else {
+        let bucket_name = need_str(a.bucket, "bucket name")?
+        let b = nats_unwrap(try { gnats.kv_bucket_bind(mut conn, bucket_name, tmo)? })?
+        if action == "get" {
+            let key = need_str(a.key, "key")?
+            let got = nats_unwrap(try { gnats.KvBucket.get(mut conn, b, key.clone(), tmo)? })?
+            match got {
+                .Some(e) => {
+                    emit_bytes(e.value.view_of())?
+                    emit("\n")?
+                }
+                .None => fail CliError.Message("key not found: ${key}"),
+            }
+        } else if action == "put" {
+            let key = need_str(a.key, "key")?
+            let payload = payload_bytes(a.value)?
+            let rev = nats_unwrap(try { gnats.KvBucket.put(mut conn, b, key, payload.view_of(), tmo)? })?
+            emit("revision=${rev}\n")?
+        } else if action == "add" {
+            let key = need_str(a.key, "key")?
+            let payload = payload_bytes(a.value)?
+            let rev = nats_unwrap(try { gnats.KvBucket.create(mut conn, b, key, payload.view_of(), tmo)? })?
+            emit("revision=${rev}\n")?
+        } else if action == "update" {
+            let key = need_str(a.key, "key")?
+            let rev = need_u64(a.revision, "--revision")?
+            let payload = payload_bytes(a.value)?
+            let nrev = nats_unwrap(try { gnats.KvBucket.update(mut conn, b, key, payload.view_of(), rev, tmo)? })?
+            emit("revision=${nrev}\n")?
+        } else if action == "delete" {
+            let key = need_str(a.key, "key")?
+            let rev = nats_unwrap(try { gnats.KvBucket.delete(mut conn, b, key, tmo)? })?
+            emit("revision=${rev}\n")?
+        } else if action == "purge" {
+            let key = need_str(a.key, "key")?
+            let rev = nats_unwrap(try { gnats.KvBucket.purge(mut conn, b, key, tmo)? })?
+            emit("revision=${rev}\n")?
+        } else if action == "history" {
+            let key = need_str(a.key, "key")?
+            let entries = nats_unwrap(try { gnats.KvBucket.history(mut conn, b, key, tmo)? })?
+            for e in entries {
+                emit("${kv_entry_line(e)}\n")?
+            }
+        } else if action == "keys" {
+            let keys = nats_unwrap(try { gnats.KvBucket.keys(mut conn, b, tmo)? })?
+            for k in keys {
+                emit("${k}\n")?
+            }
+        } else if action == "watch" {
+            let pattern = if a.key is .Some(p) { p.clone() } else { ">".clone() }
+            let count = if a.count == 0 { 1 } else { a.count }
+            let wres: Result<gnats.KvWatcher, gnats.Error> = try { gnats.KvBucket.watch(mut conn, b, pattern, tmo)? }
+            let w = match move wres {
+                .Ok(v) => v,
+                .Err(e) => fail CliError.Nats(e),
+            }
+            defer gnats.KvWatcher.close(move w)
+            let got: u64 = 0
+            while got < count {
+                let e = nats_unwrap(try { gnats.KvWatcher.next(mut w, mut conn, tmo)? })?
+                emit("${kv_entry_line(e)}\n")?
+                got = got + 1
+            }
+        } else {
+            fail CliError.Message("unknown kv action: ${a.action}")
+        }
+    }
+}
+
+priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    defer gnats.Conn.close(move conn)
+    let tmo = timeout_ms(common)
+    let action = a.action.trim()
+    if action == "create-bucket" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let cfg0 = gnats.ObjConfig.new(bucket.clone()).storage_kind(a.storage.clone())
+        let cfg = if a.description is .Some(d) { cfg0.description_text(d.clone()) } else { cfg0 }
+        let _ = nats_unwrap(try { gnats.obj_bucket_create(mut conn, cfg, tmo)? })?
+        let st = nats_unwrap(try { gnats.obj_bucket_status(mut conn, bucket, tmo)? })?
+        emit("${std.json.encode(st)}\n")?
+    } else if action == "delete-bucket" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let _ = nats_unwrap(try { gnats.obj_bucket_delete(mut conn, bucket.clone(), tmo)? })?
+        emit("deleted object bucket ${bucket}\n")?
+    } else if action == "buckets" {
+        let names = nats_unwrap(try { gnats.obj_bucket_names(mut conn, tmo)? })?
+        for n in names {
+            emit("${n}\n")?
+        }
+    } else if action == "status" {
+        let bucket = need_str(a.bucket, "bucket name")?
+        let st = nats_unwrap(try { gnats.obj_bucket_status(mut conn, bucket, tmo)? })?
+        emit("${std.json.encode(st)}\n")?
+    } else {
+        let bucket_name = need_str(a.bucket, "bucket name")?
+        let b = nats_unwrap(try { gnats.obj_bucket_bind(mut conn, bucket_name, tmo)? })?
+        if action == "put" {
+            let name = need_str(a.object_name, "object name")?
+            let data = payload_bytes(a.value)?
+            let chunk_size = a.chunk_size ?? 0
+            let desc = a.description ?? ""
+            let info = nats_unwrap(try { gnats.obj_put_bytes(mut conn, b, name, desc, data.view_of(), chunk_size, tmo)? })?
+            emit("${std.json.encode(info)}\n")?
+        } else if action == "get" {
+            let name = need_str(a.object_name, "object name")?
+            let data = nats_unwrap(try { gnats.obj_get_bytes(mut conn, b, name, tmo)? })?
+            emit_bytes(data.view_of())?
+        } else if action == "info" {
+            let name = need_str(a.object_name, "object name")?
+            let info = nats_unwrap(try { gnats.obj_info(mut conn, b, name, tmo)? })?
+            emit("${std.json.encode(info)}\n")?
+        } else if action == "delete" {
+            let name = need_str(a.object_name, "object name")?
+            let _ = nats_unwrap(try { gnats.obj_delete(mut conn, b, name.clone(), tmo)? })?
+            emit("deleted object ${name}\n")?
+        } else if action == "list" {
+            let list = nats_unwrap(try { gnats.obj_list(mut conn, b, tmo)? })?
+            for info in list {
+                emit("${std.json.encode(info)}\n")?
+            }
+        } else if action == "list-all" {
+            let list = nats_unwrap(try { gnats.obj_list_all(mut conn, b, tmo)? })?
+            for info in list {
+                emit("${std.json.encode(info)}\n")?
+            }
+        } else if action == "seal" {
+            let _ = nats_unwrap(try { gnats.obj_seal(mut conn, b, tmo)? })?
+            emit("sealed object bucket ${bucket_name}\n")?
+        } else if action == "watch" {
+            let count = if a.count == 0 { 1 } else { a.count }
+            let wres: Result<gnats.ObjWatcher, gnats.Error> = try { gnats.obj_watch(mut conn, b, tmo)? }
+            let w = match move wres {
+                .Ok(v) => v,
+                .Err(e) => fail CliError.Nats(e),
+            }
+            defer gnats.ObjWatcher.close(move w)
+            let got: u64 = 0
+            while got < count {
+                let info = nats_unwrap(try { gnats.ObjWatcher.next(mut w, mut conn, b, tmo)? })?
+                emit("${std.json.encode(info)}\n")?
+                got = got + 1
+            }
+        } else {
+            fail CliError.Message("unknown obj action: ${a.action}")
+        }
+    }
+}
+
+priv fn do_micro(a: MicroArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    defer gnats.Conn.close(move conn)
+    let tmo = timeout_ms(common)
+    let action = a.action.trim()
+    let verb = if action == "ping" { "PING".clone() } else if action == "info" { "INFO".clone() } else if action == "stats" { "STATS".clone() } else { fail CliError.Message("unknown micro action: ${a.action}") }
+    let service = a.service ?? ""
+    let id = a.id ?? ""
+    let wait = if a.collect_ms == 0 { tmo } else { a.collect_ms }
+    let replies = nats_unwrap(try { gnats.micro_discover(mut conn, verb, service, id, wait)? })?
+    if replies.len() == 0 {
+        fail CliError.Message("no micro services responded")
+    }
+    for reply in replies {
+        emit("${reply}\n")?
+    }
+}
+
 priv fn run_command(parsed: Cli) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
     let root = parsed.common.clone()
     match parsed.command {
@@ -566,6 +1007,11 @@ priv fn run_command(parsed: Cli) needs { crypto.Crypto, tls.Tls, std.sys.Clock, 
         Commands.Reply(a) => do_reply(a, root)?,
         Commands.Rtt(a) => do_rtt(a, root)?,
         Commands.Bench(a) => do_bench(a, root)?,
+        Commands.Stream(a) => do_stream(a, root)?,
+        Commands.Consumer(a) => do_consumer(a, root)?,
+        Commands.Kv(a) => do_kv(a, root)?,
+        Commands.Obj(a) => do_obj(a, root)?,
+        Commands.Micro(a) => do_micro(a, root)?,
     }
 }
 

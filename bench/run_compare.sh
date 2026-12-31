@@ -39,8 +39,9 @@ print(s.getsockname()[1])
 s.close()
 PY
 )"
-echo "==> starting nats-server on 127.0.0.1:$PORT" >&2
-nats-server -a 127.0.0.1 -p "$PORT" >"$TMP/nats.log" 2>&1 &
+echo "==> starting nats-server (JetStream) on 127.0.0.1:$PORT" >&2
+mkdir -p "$TMP/js"
+nats-server -a 127.0.0.1 -p "$PORT" -js -sd "$TMP/js" >"$TMP/nats.log" 2>&1 &
 NATS_PID=$!
 python3 - "$PORT" <<'PY'
 import socket, sys, time
@@ -76,6 +77,9 @@ SCENARIOS=(
     "pubsub_4|--mode pubsub --size 64 --subs 4 --count $(scale_count 800)"
     "req_64b|--mode req --size 64 --count $(scale_count 250) --warmup $(scale_count 25)"
     "headers_64b|--mode pub_headers --size 64 --count $(scale_count 7500) --warmup $(scale_count 100)"
+    "js_pub_256b|--mode js_pub --size 256 --count $(scale_count 100) --warmup $(scale_count 10)"
+    "js_pub_async_256b|--mode js_pub_async --size 256 --count $(scale_count 500) --warmup $(scale_count 20)"
+    "js_fetch_256b|--mode js_fetch --size 256 --count $(scale_count 300)"
 )
 
 run_one() {

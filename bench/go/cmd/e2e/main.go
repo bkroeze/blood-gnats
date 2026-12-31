@@ -19,7 +19,7 @@ func payloadBytes(n int) []byte {
 }
 
 func main() {
-	mode := flag.String("mode", "pub", "pub, pub_headers, pubsub, or req")
+	mode := flag.String("mode", "pub", "pub, pub_headers, pubsub, req, js_pub, js_pub_async, or js_fetch")
 	server := flag.String("server", "nats://127.0.0.1:4222", "NATS server URL")
 	subject := flag.String("subject", "bench.e2e", "NATS subject")
 	size := flag.Int("size", 64, "payload size bytes")
@@ -36,6 +36,12 @@ func main() {
 		err = runPubSub(*server, *subject, *size, *count, *subs)
 	case "req":
 		err = runReq(*server, *subject, *size, *count, *warmup)
+	case "js_pub":
+		err = runJSPub(*server, *subject, *size, *count, *warmup)
+	case "js_pub_async":
+		err = runJSPubAsync(*server, *subject, *size, *count, *warmup)
+	case "js_fetch":
+		err = runJSFetch(*server, *subject, *size, *count)
 	default:
 		err = fmt.Errorf("unknown mode %q", *mode)
 	}
@@ -230,5 +236,171 @@ func runReq(server, subject string, size, count, warmup int) error {
 		rps = int64(n) * 1_000_000_000 / sum
 	}
 	fmt.Printf("lang=go mode=req size=%d count=%d elapsed_ns=%d req_per_sec=%d p50_ns=%d p95_ns=%d p99_ns=%d avg_ns=%d\n", size, n, sum, rps, percentile(50), percentile(95), percentile(99), sum/int64(n))
+	return nil
+}
+
+func setupJSStream(js nats.JetStreamContext, subject string) error {
+	_ = js.DeleteStream("BENCH_JS")
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:     "BENCH_JS",
+		Subjects: []string{subject},
+		Storage:  nats.MemoryStorage,
+	})
+	return err
+}
+
+func runJSPub(server, subject string, size, count, warmup int) error {
+	payload := payloadBytes(size)
+	nc, err := nats.Connect(server)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	js, err := nc.JetStream()
+	if err != nil {
+		return err
+	}
+	if err := setupJSStream(js, subject); err != nil {
+		return err
+	}
+	for range warmup {
+		if _, err := js.Publish(subject, payload); err != nil {
+			return err
+		}
+	}
+	start := time.Now()
+	for range count {
+		if _, err := js.Publish(subject, payload); err != nil {
+			return err
+		}
+	}
+	elapsed := time.Since(start).Nanoseconds()
+	mps := int64(0)
+	if elapsed > 0 {
+		mps = int64(count) * 1_000_000_000 / elapsed
+	}
+	bps := int64(0)
+	if elapsed > 0 {
+		bps = int64(count) * int64(size) * 1_000_000_000 / elapsed
+	}
+	fmt.Printf("lang=go mode=js_pub size=%d count=%d elapsed_ns=%d msgs_per_sec=%d bytes_per_sec=%d\n", size, count, elapsed, mps, bps)
+	return nil
+}
+
+func runJSPubAsync(server, subject string, size, count, warmup int) error {
+	payload := payloadBytes(size)
+	nc, err := nats.Connect(server)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	js, err := nc.JetStream(nats.PublishAsyncMaxPending(128))
+	if err != nil {
+		return err
+	}
+	if err := setupJSStream(js, subject); err != nil {
+		return err
+	}
+	for range warmup {
+		if _, err := js.Publish(subject, payload); err != nil {
+			return err
+		}
+	}
+	start := time.Now()
+	for i := range count {
+		fut, err := js.PublishAsync(subject, payload)
+		if err != nil {
+			return err
+		}
+		if (i+1)%128 == 0 {
+			select {
+			case <-fut.Ok():
+			case err := <-fut.Err():
+				return err
+			case <-time.After(15 * time.Second):
+				return fmt.Errorf("async publish timeout")
+			}
+		}
+	}
+	select {
+	case <-js.PublishAsyncComplete():
+	case <-time.After(15 * time.Second):
+		return fmt.Errorf("async publish complete timeout")
+	}
+	elapsed := time.Since(start).Nanoseconds()
+	mps := int64(0)
+	if elapsed > 0 {
+		mps = int64(count) * 1_000_000_000 / elapsed
+	}
+	bps := int64(0)
+	if elapsed > 0 {
+		bps = int64(count) * int64(size) * 1_000_000_000 / elapsed
+	}
+	fmt.Printf("lang=go mode=js_pub_async size=%d count=%d elapsed_ns=%d msgs_per_sec=%d bytes_per_sec=%d\n", size, count, elapsed, mps, bps)
+	return nil
+}
+
+func runJSFetch(server, subject string, size, count int) error {
+	payload := payloadBytes(size)
+	nc, err := nats.Connect(server)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	js, err := nc.JetStream()
+	if err != nil {
+		return err
+	}
+	if err := setupJSStream(js, subject); err != nil {
+		return err
+	}
+	for range count {
+		if _, err := js.Publish(subject, payload); err != nil {
+			return err
+		}
+	}
+	_, err = js.AddConsumer("BENCH_JS", &nats.ConsumerConfig{
+		Durable:       "BENCH",
+		FilterSubject: subject,
+		AckPolicy:     nats.AckExplicitPolicy,
+	})
+	if err != nil {
+		return err
+	}
+	sub, err := js.PullSubscribe(subject, "BENCH")
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	got := 0
+	for got < count {
+		batch := min(256, count-got)
+		msgs, err := sub.Fetch(batch, nats.MaxWait(5*time.Second))
+		if err != nil {
+			return err
+		}
+		if len(msgs) == 0 {
+			return fmt.Errorf("JetStream fetch returned no messages")
+		}
+		for _, m := range msgs {
+			if err := m.Ack(); err != nil {
+				return err
+			}
+			got++
+		}
+	}
+	if err := nc.Flush(); err != nil {
+		return err
+	}
+	elapsed := time.Since(start).Nanoseconds()
+	mps := int64(0)
+	if elapsed > 0 {
+		mps = int64(count) * 1_000_000_000 / elapsed
+	}
+	bps := int64(0)
+	if elapsed > 0 {
+		bps = int64(count) * int64(size) * 1_000_000_000 / elapsed
+	}
+	fmt.Printf("lang=go mode=js_fetch size=%d count=%d elapsed_ns=%d msgs_per_sec=%d bytes_per_sec=%d\n", size, count, elapsed, mps, bps)
 	return nil
 }
