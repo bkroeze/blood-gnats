@@ -1,4 +1,11 @@
-# `gnats` — NATS Client Library, CLI & Benchmarks for Blood
+<p align="center">
+  <img src="images/gnats-logo.svg" alt="gnats" width="440">
+</p>
+
+<p align="center">
+  <img src="images/gnats-icon.svg" alt="" width="28" align="middle">
+  <strong>NATS client library, CLI &amp; benchmarks for Blood</strong>
+</p>
 
 `gnats` is a NATS client library, command-line client, and Go-`nats.go` comparison suite written in [Blood](https://github.com/blood-lang/blood) (`0.0.28`). It targets practical feature parity with `nats.go` for core NATS, JetStream, Key-Value, Object Store, and NATS Micro, with Blood-idiomatic linear resource ownership, explicit capabilities, and zero-allocation hot paths.
 
@@ -55,7 +62,8 @@ The repository's primary development interface is `justfile`. Run `just` with no
 | `just lint [--fix]` | Lint the workspace (`blood lint`; pass `--fix` to apply safe fixes). |
 | `just lint-dead` | Report dead code (`blood lint --dead`). |
 | `just test [args]` | Run workspace tests (`blood test`); forward package/test filters, e.g. `just test gnats` or `just test -k nuid`. |
-| `just ci` | Run `check`, `lint`, and `test` in sequence. |
+| `just scan [args]` | Run the Blood security scanner on the workspace (`blood-scanner scan .`); pass limit/output flags, e.g. `--fail-on-severity high`. |
+| `just ci` | Run `check`, `lint`, `test`, and `scan` in sequence. |
 | `just build` | Build the release CLI at `bin/gnats` (`--opt 3 --lto thin`, `BLOOD_CPU=native` by default). Override CPU with `BLOOD_CPU=x86-64-v3 just build`. |
 | `just run [args]` | Build/run the CLI from source through `blood run gnats-cli -- ...`, e.g. `just run pub foo hi`. |
 | `just install` | Build and install `bin/gnats` to `~/.local/bin/gnats` (override with `PREFIX=/path just install`). |
