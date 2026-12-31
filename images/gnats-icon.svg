@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="330 252 876 876" role="img" aria-labelledby="title">
+<title id="title">Gnats project icon</title>
+<defs>
+    <mask id="wing-cutouts" maskUnits="userSpaceOnUse" x="350" y="375" width="840" height="370">
+      <path fill="white" d="M350 375H1190V745H350Z"/>
+      <g fill="#000">
+        <circle cx="476" cy="485" r="25"/>
+        <path d="M476 485 618 593 704 697" fill="none" stroke="#000" stroke-width="19" stroke-linejoin="round"/>
+        <path d="M468 599 596 579 619 599Z"/>
+      </g>
+    </mask>
+  </defs>
+  <g id="gnat">
+    <path d="M711 620C665 556 606 474 548 430 493 388 437 389 397 425 350 465 360 536 404 580 461 638 563 682 683 714L694 668Z" fill="#B01732" mask="url(#wing-cutouts)"/>
+    <g transform="translate(1536 0) scale(-1 1)">
+      <path d="M711 620C665 556 606 474 548 430 493 388 437 389 397 425 350 465 360 536 404 580 461 638 563 682 683 714L694 668Z" fill="#B01732" mask="url(#wing-cutouts)"/>
+    </g>
+    <path d="M683 405C715 413 735 440 743 478M853 405C821 413 801 440 793 478" fill="none" stroke="#17151B" stroke-width="19" stroke-linecap="round"/>
+    <path fill="#17151B" d="M716 580C701 560 703 534 715 516 727 497 746 486 768 486 790 486 809 497 821 516 833 534 835 560 820 580 802 567 786 561 768 561 750 561 734 567 716 580Z"/>
+    <path fill="#B01732" d="M768 574C782 574 809 648 823 692 845 758 846 807 829 867 815 913 793 952 768 984 743 952 721 913 707 867 690 807 691 758 713 692 727 648 754 574 768 574Z"/>
+  </g>
+</svg>
