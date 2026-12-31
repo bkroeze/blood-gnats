@@ -24,6 +24,7 @@ pub struct JsConsumerConfig {
     pub max_bytes: i64 = 0,
     pub num_replicas: u32 = 0,
     pub mem_storage: bool = false,
+    pub metadata: Option<std.json.Value> = .None,
 }
 
 pub fn JsConsumerConfig.default_of() -> JsConsumerConfig {
@@ -49,6 +50,7 @@ pub fn JsConsumerConfig.default_of() -> JsConsumerConfig {
         max_bytes: 0,
         num_replicas: 0,
         mem_storage: false,
+        metadata: .None,
     }
 }
 
@@ -302,12 +304,10 @@ priv fn js_pull_collect(
             .Err(e) => fail e,
         }
         let exp_ms = req.expires / 1_000_000
-        let tmo = if timeout_ms > exp_ms {
-            if timeout_ms > 0 { timeout_ms } else if exp_ms > 0 { exp_ms + 1000 } else { 2000 }
+        let tmo = if timeout_ms > 0 {
+            timeout_ms
         } else if exp_ms > 0 {
             exp_ms + 1000
-        } else if timeout_ms > 0 {
-            timeout_ms
         } else {
             2000
         }
@@ -364,7 +364,8 @@ pub fn js_pull_fetch(
     timeout_ms: u64,
 ) -> Vec<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let exp = if expires_ms > 0 { expires_ms } else { if timeout_ms > 0 { timeout_ms } else { 5000 } }
-    js_pull_collect(mut c, stream, consumer, JsPullRequest.new(batch, exp, false), timeout_ms)?
+    let server_exp = if timeout_ms > 100u64 && exp >= timeout_ms { timeout_ms - 100u64 } else { exp }
+    js_pull_collect(mut c, stream, consumer, JsPullRequest.new(batch, server_exp, false), timeout_ms)?
 }
 
 pub fn js_pull_fetch_no_wait(

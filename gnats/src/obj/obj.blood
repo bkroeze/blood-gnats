@@ -3,6 +3,8 @@ namespace gnats
 
 pub const OBJ_DEFAULT_CHUNK_SIZE: u64 = 131072
 pub const OBJ_DIGEST_PREFIX: str = "SHA-256="
+pub const OBJ_FETCH_BATCH_MAX: u64 = 64u64
+pub const OBJ_FETCH_IDLE_TIMEOUT_MS: u64 = 5000u64
 
 @derive(Eq, Show)
 pub struct ObjConfig {
@@ -303,13 +305,30 @@ pub fn obj_put_bytes(
         .Err(Error.NotFound(_)) => (),
         .Err(e) => fail e,
     }
-    let off: u64 = 0
-    while off < n {
-        let take = if off + cs > n { n - off } else { cs }
-        let _ = js_publish(mut c, chunk_subj, data[off..off + take], Headers.new(), timeout_ms)?
-        off = off + take
+    let hasher = std.crypto.Sha256.new()
+    let wrote: Result<(), Error> = try {
+        let off: u64 = 0
+        while off < n {
+            let take = if off + cs > n { n - off } else { cs }
+            let chunk = data[off..off + take]
+            hasher.update(chunk)
+            let _ = js_publish(mut c, chunk_subj, chunk, Headers.new(), timeout_ms)?
+            off = off + take
+        }
+        ()
     }
-    let digest = "${OBJ_DIGEST_PREFIX}${std.enc.base64_str(sha256(data), std.enc.Base64.Url)}"
+    match move wrote {
+        .Err(e) => {
+            let cleanup: Result<u64, Error> = try { js_stream_purge_filter(mut c, b.stream, "${b.chunk_prefix}${nuid}", timeout_ms)? }
+            match move cleanup {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail e
+        }
+        .Ok(_) => (),
+    }
+    let digest = "${OBJ_DIGEST_PREFIX}${std.enc.base64_str(hasher.finish(), std.enc.Base64.Url)}"
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     let info = ObjInfo {
         name: name.clone(),
@@ -326,7 +345,21 @@ pub fn obj_put_bytes(
     let headers = Headers.new()
     headers.set(JS_MSG_ROLLUP_HDR, "sub")
     let meta_bytes: [u8] = std.json.encode(info.clone())
-    let _ = js_publish(mut c, meta_subj, meta_bytes, headers, timeout_ms)?
+    let published: Result<(), Error> = try {
+        let _ = js_publish(mut c, meta_subj, meta_bytes, headers, timeout_ms)?
+        ()
+    }
+    match move published {
+        .Err(e) => {
+            let cleanup: Result<u64, Error> = try { js_stream_purge_filter(mut c, b.stream, "${b.chunk_prefix}${nuid}", timeout_ms)? }
+            match move cleanup {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            fail e
+        }
+        .Ok(_) => (),
+    }
     if !old_deleted && old_nuid != nuid {
         let _ = js_stream_purge_filter(mut c, b.stream, "${b.chunk_prefix}${old_nuid}", timeout_ms)?
     }
@@ -353,17 +386,21 @@ pub fn obj_get_bytes(
     if info.deleted {
         fail Error.NotFound("object ${name} was deleted")
     }
+    let hasher = std.crypto.Sha256.new()
     let out: Vec<u8> = []
-    if info.chunks > 0 {
+    let remaining = info.chunks.to_u64()
+    if remaining > 0 {
         let filter = "${b.chunk_prefix}${info.nuid}"
         let inbox = Conn.next_inbox(mut c)?
         let cname = std.text.replace(inbox, ".", "_")
         let cfg = JsConsumerConfig.ephemeral(cname).filter(filter).ack_policy_kind("none")
         let _ = js_consumer_create(mut c, b.stream, cfg, timeout_ms)?
         let r: Result<(), Error> = try {
-            let remaining = info.chunks.to_u64()
+            let expected_consumer_seq: u64 = 1u64
             while remaining > 0 {
-                let msgs = js_pull_fetch(mut c, b.stream, cname, remaining, timeout_ms, timeout_ms)?
+                let want = if remaining > OBJ_FETCH_BATCH_MAX { OBJ_FETCH_BATCH_MAX } else { remaining }
+                let idle_ms = if timeout_ms > 0 && timeout_ms < OBJ_FETCH_IDLE_TIMEOUT_MS { timeout_ms } else { OBJ_FETCH_IDLE_TIMEOUT_MS }
+                let msgs = js_pull_fetch(mut c, b.stream, cname, want, idle_ms, timeout_ms)?
                 if msgs.len() == 0 {
                     break
                 }
@@ -371,8 +408,18 @@ pub fn obj_get_bytes(
                     if m.status_code != 0 {
                         continue
                     }
+                    if m.consumer_seq != expected_consumer_seq {
+                        fail Error.Js("object ${name} chunk sequence gap")
+                    }
+                    expected_consumer_seq = expected_consumer_seq + 1u64
                     out.push_bytes(m.payload.view_of())
-                    remaining = if remaining > 0 { remaining - 1 } else { 0 }
+                    hasher.update(m.payload.view_of())
+                    if remaining > 0 {
+                        remaining = remaining - 1u64
+                    }
+                    if remaining == 0 {
+                        break
+                    }
                 }
             }
             ()
@@ -387,12 +434,16 @@ pub fn obj_get_bytes(
             .Err(e) => fail e,
         }
     }
-    if info.digest.len() > OBJ_DIGEST_PREFIX.len() && info.digest.starts_with(OBJ_DIGEST_PREFIX) {
-        let expected = info.digest[OBJ_DIGEST_PREFIX.len()..info.digest.len()].clone()
-        let actual = std.enc.base64_str(sha256(out.view_of()), std.enc.Base64.Url)
-        if actual != expected {
-            fail Error.Js("object ${name} digest mismatch (expected ${expected}, got ${actual})")
-        }
+    if remaining != 0 || out.len() != info.size {
+        fail Error.Js("object ${name} truncated: got ${out.len()} of ${info.size} bytes")
+    }
+    if info.digest.len() <= OBJ_DIGEST_PREFIX.len() || !info.digest.starts_with(OBJ_DIGEST_PREFIX) {
+        fail Error.Js("object ${name} has missing or unsupported digest")
+    }
+    let expected = info.digest[OBJ_DIGEST_PREFIX.len()..info.digest.len()].clone()
+    let actual = std.enc.base64_str(hasher.finish(), std.enc.Base64.Url)
+    if actual != expected {
+        fail Error.Js("object ${name} digest mismatch (expected ${expected}, got ${actual})")
     }
     out
 }

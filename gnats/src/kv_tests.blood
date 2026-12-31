@@ -33,6 +33,7 @@ test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
                 assert e.key == "alpha"
                 assert e.value == b"one"
                 assert e.revision == r1
+                assert e.created_ns > 0
                 assert !e.is_deleted()
             }
             .None => assert false,
@@ -167,4 +168,16 @@ test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
             _ => assert false,
         }
     }
+}
+
+test "kv_valid_key uses subject token validation for wildcard cases" {
+    assert kv_valid_key("alpha")
+    assert kv_valid_key("a.b.c")
+    assert kv_valid_key("a.*.c")
+    assert !kv_valid_key("foo*")
+    assert !kv_valid_key("")
+    assert !kv_valid_key(".leading")
+    assert !kv_valid_key("trailing.")
+    assert !kv_valid_key("a..b")
+    assert !kv_valid_key("a b")
 }

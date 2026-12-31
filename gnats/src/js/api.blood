@@ -74,6 +74,8 @@ pub struct JsStreamConfig {
     pub allow_rollup_hdrs: bool = false,
     pub deny_delete: bool = false,
     pub sealed: bool = false,
+    pub compression: str = "none",
+    pub metadata: Option<std.json.Value> = .None,
 }
 
 pub fn JsStreamConfig.new(name: str, subjects: Vec<str>) -> JsStreamConfig {
@@ -99,6 +101,8 @@ pub fn JsStreamConfig.default_of() -> JsStreamConfig {
         allow_rollup_hdrs: false,
         deny_delete: false,
         sealed: false,
+        compression: "none",
+        metadata: .None,
     }
 }
 

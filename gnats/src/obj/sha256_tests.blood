@@ -1,9 +1,24 @@
 namespace gnats
 
-test "SHA-256 matches FIPS 180-4 known vectors" {
-    assert std.enc.hex_32(sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    let abc: [u8] = b"abc"
-    assert std.enc.hex_32(sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let abcdefgh: [u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-    assert std.enc.hex_32(sha256(abcdefgh)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+test "std.crypto.Sha256 matches FIPS 180-4 vectors and streaming updates" {
+    let empty = std.crypto.Sha256.new()
+    assert std.enc.hex_32(empty.finish()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let h1 = std.crypto.Sha256.new()
+    h1.update(b"abc")
+    assert std.enc.hex_32(h1.finish()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let h2 = std.crypto.Sha256.new()
+    h2.update(b"abcdbcdecd")
+    h2.update(b"efdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert std.enc.hex_32(h2.finish()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let h3 = std.crypto.Sha256.new()
+    let block: [u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let i: u64 = 0
+    while i < block.len() {
+        h3.update(block[i..i + 1])
+        i = i + 1
+    }
+    assert std.enc.hex_32(h3.finish()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 }

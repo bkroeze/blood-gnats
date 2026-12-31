@@ -106,30 +106,8 @@ priv fn kv_valid_bucket(name: str) -> bool {
     true
 }
 
-priv fn kv_is_key_byte(c: u8) -> bool {
-    kv_is_bucket_byte(c) || c == 47 || c == 61 || c == 46 || c == 42
-}
-
 pub fn kv_valid_key(key: str) -> bool {
-    let b: [u8] = key
-    if b.len() == 0 || b[0] == 46 || b[b.len() - 1] == 46 {
-        return false
-    }
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c == 42 {
-            return false
-        }
-        if !kv_is_key_byte(c) {
-            return false
-        }
-        if c == 46 && i > 0 && b[i - 1] == 46 {
-            return false
-        }
-        i = i + 1
-    }
-    true
+    valid_sub_subject(key)
 }
 
 pub fn kv_valid_search(pattern: str) -> bool {
@@ -303,13 +281,26 @@ pub fn kv_bucket_names(
     out
 }
 
+priv fn kv_timestamp_ns(s: str) -> u64 {
+    let ts = try { std.time.parse_rfc3339(s)? } catch {
+        std.Malformed { .. } => std.time.Timestamp { ns: 0 },
+    }
+    if ts.ns > 0 { ts.ns.to_u64() } else { 0u64 }
+}
+
 priv fn kv_entry_from_stored(bucket: str, stored: JsStoredMsg) -> KvEntry fails { Error } {
     let key = kv_parse_key(bucket, stored.subject)?
     let op = match stored.headers.get(KV_OPERATION_HDR) {
         .Some(v) => v,
         .None => "",
     }
-    KvEntry { key, value: stored.payload.clone(), revision: stored.seq, operation: op, created_ns: 0 }
+    KvEntry {
+        key,
+        value: stored.payload.clone(),
+        revision: stored.seq,
+        operation: op,
+        created_ns: kv_timestamp_ns(stored.time),
+    }
 }
 
 priv fn kv_entry_from_js(b: KvBucket, m: JsMessage) -> KvEntry fails { Error } {
@@ -559,20 +550,59 @@ pub fn KvBucket.keys(
     b: KvBucket,
     timeout_ms: u64,
 ) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let entries = kv_pull_entries(mut c, b, "${b.prefix}>", timeout_ms)?
-    let state = std.Map.new<str, str>()
-    for e in entries {
-        state.put(e.key.clone(), e.operation.clone())
-    }
+    let inbox = Conn.next_inbox(mut c)?
+    let name = std.text.replace(inbox, ".", "_")
+    let cfg = JsConsumerConfig.ephemeral(name)
+        .filter("${b.prefix}>")
+        .deliver_policy_kind("last_per_subject")
+        .ack_policy_kind("none")
+        .headers_only_mode(true)
+    let _ = js_consumer_create(mut c, b.stream, cfg, timeout_ms)?
     let out: Vec<str> = []
-    for k in state.keys() {
-        let op = state.get(k.clone()) ?? ""
-        if op.len() == 0 {
-            out.push(k.clone())
+    let r: Result<(), Error> = try {
+        let empty_retries: u64 = 0
+        while true {
+            let msgs = js_pull_fetch(mut c, b.stream, name, 256, 300, timeout_ms)?
+            if msgs.len() == 0 {
+                let ci = js_consumer_info(mut c, b.stream, name, timeout_ms)?
+                if ci.num_pending == 0 {
+                    break
+                }
+                empty_retries = empty_retries + 1u64
+                if empty_retries >= 8u64 {
+                    fail Error.Timeout("KV key listing did not drain pending messages")
+                }
+                continue
+            }
+            empty_retries = 0
+            for m in msgs {
+                if m.status_code != 0 {
+                    continue
+                }
+                let key = kv_parse_key(b.name, m.subject)?
+                let op = match m.headers.get(KV_OPERATION_HDR) {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                if op.len() == 0 {
+                    out.push(key)
+                }
+            }
         }
+        ()
     }
-    out.sort()
-    out
+    let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream, name, timeout_ms)? }
+    match move del_res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match r {
+        .Ok(_) => {
+            out.sort()
+            out
+        }
+        .Err(e) => fail e,
+    }
 }
 
 pub fn KvBucket.watch(

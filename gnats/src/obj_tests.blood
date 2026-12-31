@@ -148,3 +148,81 @@ test "Object Store bucket, chunked put/get, digest, list, delete, seal, watch" {
         }
     }
 }
+
+test "Object Store rejects truncated reads and unknown digests and supports multi-batch get" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-obj-check")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = obj_test_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect("nats://127.0.0.1:${port}", Options.default())?
+        defer Conn.close(move c)
+        let cfg = ObjConfig.new("OBJCHK").max_bytes_count(4194304).storage_kind("memory")
+        let b = obj_bucket_create(mut c, cfg, 3000)?
+
+        let big = obj_test_pattern(130)
+        let big_info = obj_put_bytes(mut c, b, "multi", "", big.view_of(), 1, 3000)?
+        assert big_info.chunks == 130
+        let big_got = obj_get_bytes(mut c, b, "multi", 5000)?
+        assert big_got == big
+
+        let tdata = obj_test_pattern(100)
+        let tinfo = obj_put_bytes(mut c, b, "trunc", "", tdata.view_of(), 50, 3000)?
+        assert tinfo.chunks == 2
+        let last = js_stream_get_last_msg(mut c, b.stream, "${b.chunk_prefix}${tinfo.nuid}", 3000)?
+        js_stream_delete_msg(mut c, b.stream, last.seq, 3000)?
+        let trunc_res: Result<Vec<u8>, Error> = try { obj_get_bytes(mut c, b, "trunc", 600)? }
+        match trunc_res {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+
+        let binfo = obj_put(mut c, b, "bad", b"data", 3000)?
+        let bad_info = ObjInfo {
+            name: "bad",
+            description: "",
+            bucket: b.name.clone(),
+            nuid: binfo.nuid.clone(),
+            size: 0,
+            mtime: binfo.mtime.clone(),
+            chunks: 0,
+            digest: "SHA-512=unknown",
+            deleted: false,
+        }
+        let meta_subj = "${b.meta_prefix}${std.enc.base64_str(b"bad", std.enc.Base64.Url)}"
+        let h = Headers.new()
+        h.set(JS_MSG_ROLLUP_HDR, "sub")
+        let mb: [u8] = std.json.encode(bad_info)
+        let _ = js_publish(mut c, meta_subj, mb, h, 3000)?
+        let bad_res: Result<Vec<u8>, Error> = try { obj_get_bytes(mut c, b, "bad", 3000)? }
+        match bad_res {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "obj_seal preserves compression configuration" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-obj-seal")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = obj_test_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect("nats://127.0.0.1:${port}", Options.default())?
+        defer Conn.close(move c)
+        let cfg = ObjConfig.new("OBJSEAL")
+        let b = obj_bucket_create(mut c, cfg, 3000)?
+        let before = js_stream_info(mut c, b.stream, 3000)?
+        let updated = JsStreamConfig { compression: "s2", ..before.config.clone() }
+        let info2 = js_stream_update(mut c, updated, 3000)?
+        assert info2.config.compression == "s2"
+        obj_seal(mut c, b, 3000)?
+        let after = js_stream_info(mut c, b.stream, 3000)?
+        assert after.config.sealed
+        assert after.config.compression == "s2"
+    }
+}
