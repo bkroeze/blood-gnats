@@ -1,0 +1,82 @@
+namespace gnats
+
+priv fn test_nats_parse_port(text: str) -> Option<u16> {
+    let b: [u8] = text
+    let needle: [u8] = "://127.0.0.1:"
+    let at = std.bytes.find(b, 0, b.len(), needle)
+    if at >= b.len() {
+        return .None
+    }
+    let i: u64 = at + needle.len()
+    let v: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        if v > 65535u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    if v == 0u64 {
+        .None
+    } else {
+        .Some(v.to_u16())
+    }
+}
+
+/// Starts a nats-server with `-p -1 --ports_file_dir`, waits for its ports file, and
+/// returns the chosen port plus the linear child handle. Stdout/stderr are null-drained.
+pub fn test_nats_start(extra: Vec<str>) -> (u16, std.sys.IoChild) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("gnats-nats")?
+    defer tmp.close_quiet()
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", "-1", "--ports_file_dir", tmp.path().clone()]
+    for a in extra {
+        argv.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdout: .Null,
+        stderr: .Null,
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 8_000_000_000)
+    let port: Option<u16> = .None
+    while std.sys.Clock.now() < deadline {
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(tmp.path())? }
+        match move listed {
+            .Ok(entries) => {
+                for e in entries {
+                    if port is .None && e.name.ends_with(".ports") {
+                        let path = std.text.concat(tmp.path(), std.text.concat("/", e.name))
+                        let read_res: Result<std.bytes.Bytes, std.sys.IoError> = try { std.sys.Fs.read_regular_bounded(path, 4096)? }
+                        match move read_res {
+                            .Ok(bytes) => {
+                                let utf_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bytes.view_of())? }
+                                match move utf_res {
+                                    .Ok(text) => port = test_nats_parse_port(text),
+                                    .Err(_) => (),
+                                }
+                            }
+                            .Err(_) => (),
+                        }
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+        if port is .Some(_) {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    match move port {
+        .Some(p) => (p, child),
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server did not publish a port")
+        },
+    }
+}

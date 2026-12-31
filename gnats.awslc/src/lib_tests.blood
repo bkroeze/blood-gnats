@@ -1,0 +1,134 @@
+namespace gnats.awslc
+
+priv const TEST_CA_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBZTCCAQqgAwIBAgIUAMRHey/c/CC2N2SjyVo3nEuIBn0wCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNZ25hdHMtdGVzdC1jYTAeFw0yNjEyMzEwNTA0MzRaFw0zNjEy\nMjgwNTA0MzRaMBgxFjAUBgNVBAMMDWduYXRzLXRlc3QtY2EwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAAQrfz7BqnuygX1QgqYldLPvTbUrZiigY35cvarsyg5wfFj6\nzzUTguZqzP5R1QTRw1rhwHCHHtSj2awqe6yrkoz2ozIwMDAdBgNVHQ4EFgQU8G4t\nHXJttOCyz0lJE/jiAyEvrVswDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJ\nADBGAiEAtGGTIBBkGVMhGFJtTZmOhImFelZ02282vXJz53gbDOcCIQDX4Mpzzf+c\n+Oe27GeC1ZEU6+O/I+SEyNwf32Tn/P8MMg==\n-----END CERTIFICATE-----\n"
+
+priv const TEST_SERVER_CERT_PEM: str = "-----BEGIN CERTIFICATE-----\nMIIBYDCCAQegAwIBAgIUSP+ohYNAdNdmBsQG9IviXUBO2Y4wCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNZ25hdHMtdGVzdC1jYTAeFw0yNjEyMzEwNTA0MzVaFw0zNjEy\nMjgwNTA0MzVaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG\nSM49AwEHA0IABCFVw46WyXSzRYl7XXdlx/KOdJBB/Dr4+p7mlEH6IxIC7oGj3U+I\nwGvUb4qdTedeRkDFWWSxf+yRWArGvDQKb6+jMzAxMBoGA1UdEQQTMBGCCWxvY2Fs\naG9zdIcEfwAAATATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNHADBE\nAiBldwTP5kg8VBjFUioLyG11Kj+bHxdhMrSeaVCHp8jn9AIgK9VxZSVWG2G1wBO7\n+yjTTtNV1qqzYLghm22zlOaWYAE=\n-----END CERTIFICATE-----\n"
+
+priv const TEST_SERVER_KEY_PEM: str = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEII4bg4yUiya7ZdRdULL6Ql1IwM4m6nCxfYpiC2p/avGaoAoGCCqGSM49\nAwEHoUQDQgAEIVXDjpbJdLNFiXtdd2XH8o50kEH8Ovj6nuaUQfojEgLugaPdT4jA\na9Rvip1N515GQMVZZLF/7JFYCsa8NApvrw==\n-----END EC PRIVATE KEY-----\n"
+
+priv fn pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn start_tls_server(port: u16, cert: str, key: str) -> std.sys.IoChild needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64()), "--tls", "--tlscert", cert.clone(), "--tlskey", key.clone()]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return child
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+priv fn b64url_val(c: u8) -> Option<u8> {
+    if c >= 65u8 && c <= 90u8 {
+        .Some(c - 65u8)
+    } else if c >= 97u8 && c <= 122u8 {
+        .Some(c - 97u8 + 26u8)
+    } else if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8 + 52u8)
+    } else if c == 45u8 {
+        .Some(62u8)
+    } else if c == 95u8 {
+        .Some(63u8)
+    } else {
+        .None
+    }
+}
+
+priv fn b64url_decode(s: str) -> Vec<u8> fails { gnats.Error } {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let v = match b64url_val(b[i]) {
+            .Some(v) => v,
+            .None => fail gnats.Error.Config("invalid base64url"),
+        }
+        buf = ((buf << 6) | v.to_u32()) & 0xFFFFu32
+        bits = bits + 6u32
+        if bits >= 8u32 {
+            bits = bits - 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+test "AWS-LC backend drives gnats TLS, crypto, and Ed25519 verification" {
+    provide { std.sys.Host, Backend } {
+        let seed: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < 32 {
+            seed[i] = (i + 11).to_u8()
+            i = i + 1
+        }
+        let seed_str = gnats.encode_nkey_seed(.User, seed)
+        let message = b"awslc-nonce"
+        let sig = gnats.nkey_sign(seed_str, message)?
+        let nk = gnats.decode_nkey_seed(seed_str)?
+        assert sig.public_key == nk.public_key
+        assert sig.signature_b64url.len() == 86
+        let sig_bytes = b64url_decode(sig.signature_b64url)?
+        assert sig_bytes.len() == 64
+        let pk_raw = gnats.decode_nkey_public(nk.public_key)?
+        let pk = crypto.ed25519.PublicKey.new(pk_raw)
+        let sig_obj = match try { crypto.ed25519.Signature.from_bytes(sig_bytes.view_of())? } {
+            .Ok(s) => s,
+            .Err(_) => fail gnats.Error.Auth("invalid signature bytes"),
+        }
+        assert pk.verify(message, sig_obj)
+        assert !pk.verify(b"wrong-message", sig_obj)
+
+        let tmp = std.test.TempDir.with_prefix("gnats-awslc")?
+        defer tmp.close_quiet()
+        let ca_path = std.text.concat(tmp.path(), "/ca.pem")
+        let cert_path = std.text.concat(tmp.path(), "/server.pem")
+        let key_path = std.text.concat(tmp.path(), "/server.key")
+        let ca_bytes: [u8] = TEST_CA_PEM
+        let cert_bytes: [u8] = TEST_SERVER_CERT_PEM
+        let key_bytes: [u8] = TEST_SERVER_KEY_PEM
+        std.sys.Fs.write_atomic(ca_path, ca_bytes)?
+        std.sys.Fs.write_atomic(cert_path, cert_bytes)?
+        std.sys.Fs.write_atomic(key_path, key_bytes)?
+        let port = pick_port()?
+        let child = start_tls_server(port, cert_path, key_path)?
+        defer std.sys.IoChild.abort(move child)
+        let c = gnats.connect("tls://127.0.0.1:${port}", gnats.Options.default().with_tls_ca_file(ca_path))?
+        defer gnats.Conn.close(move c)
+        assert gnats.Conn.is_connected(c)
+        let s = gnats.Conn.subscribe(mut c, "awslc.tls")?
+        let r: Result<(), gnats.Error> = try {
+            gnats.Conn.publish(mut c, "awslc.tls", b"aws-lc")?
+            gnats.Conn.flush(mut c)?
+            let m = gnats.Sub.next_timeout(mut s, mut c, 2_000_000_000)?
+            assert m.payload == b"aws-lc"
+            ()
+        }
+        gnats.Sub.close(move s)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}

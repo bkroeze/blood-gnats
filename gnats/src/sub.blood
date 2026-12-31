@@ -186,6 +186,8 @@ priv fn conn_subscribe_impl(
         delivered: 0,
         max_msgs,
     })
+    let new_idx = c.subs.len() - 1u64
+    conn_set_sub_slot(mut c, sid, new_idx)
     Sub { sid, subject: subject.clone(), queue: queue.clone(), channel: ch }
 }
 
@@ -196,16 +198,11 @@ pub fn Sub.auto_unsub(mut s: Sub, mut c: Conn, max_msgs: u64) needs { crypto.Cry
     }
     encode_unsub(mut c.tx, s.sid, .Some(max_msgs))
     write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
-    let i: u64 = 0
-    while i < c.subs.len() {
-        if c.subs[i].sid == s.sid {
-            c.subs[i].max_msgs = max_msgs
-            if c.subs[i].delivered >= max_msgs {
-                conn_remove_sub_at(mut c, i)
-            }
-            return
+    if conn_sub_index(c, s.sid) is .Some(at) {
+        c.subs[at].max_msgs = max_msgs
+        if c.subs[at].delivered >= max_msgs {
+            conn_remove_sub_at(mut c, at)
         }
-        i = i + 1
     }
 }
 
@@ -229,21 +226,27 @@ pub fn Sub.unsubscribe(move s: Sub, mut c: Conn) needs { crypto.Crypto, tls.Tls,
 }
 
 priv fn conn_remove_sub_by_sid(mut c: Conn, sid: u64) {
-    let i: u64 = 0
-    while i < c.subs.len() {
-        if c.subs[i].sid == sid {
-            conn_remove_sub_at(mut c, i)
-            return
-        }
-        i = i + 1
+    if conn_sub_index(c, sid) is .Some(at) {
+        conn_remove_sub_at(mut c, at)
     }
 }
 
 priv fn conn_remove_sub_at(mut c: Conn, at: u64) {
+    if at < c.subs.len() {
+        let sid = c.subs[at].sid
+        if sid < c.sub_slots.len() {
+            c.sub_slots[sid] = 0u64
+        }
+    }
     if c.subs.try_remove(at) is .Some(e) {
         let SubEntry { sink, .. } = move e
         std.sync.Sink.close(sink)
         std.sync.Sink.release(move sink)
+    }
+    let i = at
+    while i < c.subs.len() {
+        conn_set_sub_slot(mut c, c.subs[i].sid, i)
+        i = i + 1u64
     }
 }
 
@@ -252,7 +255,7 @@ priv fn conn_release_subs(move subs: Vec<SubEntry>) {
         match std.Vec.into_empty(move rest) {
             .Ok(_) => break,
             .Err(v) => {
-                while v.try_remove(0) is .Some(e) {
+                while v.try_pop() is .Some(e) {
                     let SubEntry { sink, .. } = move e
                     std.sync.Sink.close(sink)
                     std.sync.Sink.release(move sink)

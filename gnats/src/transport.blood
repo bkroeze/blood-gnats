@@ -734,6 +734,88 @@ priv fn trans_poll_close(mut poll: std.sys.Poller) needs { std.sys.Poll } {
     std.sys.Poll.close(mut poll) ?? ()
 }
 
+priv fn tls_load_roots(ca_file: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if ca_file.len() > 0 {
+        let pem_res = try { std.sys.Fs.read_regular_bounded(ca_file, 4u64 * 1024u64 * 1024u64)? }
+        let pem = match move pem_res {
+            .Err(e) => fail Error.Io("failed to read TLS CA file: ${std.text.show(e)}"),
+            .Ok(pem) => pem,
+        }
+        let from_pem = try { tls.TrustStore.from_pem(pem.view_of())? }
+        match move from_pem {
+            .Ok(r) => r,
+            .Err(e) => fail Error.Auth("invalid TLS CA bundle: ${std.text.show(e)}"),
+        }
+    } else {
+        let sys = try { tls.TrustStore.system()? }
+        match move sys {
+            .Ok(r) => r,
+            .Err(e) => fail Error.Io("failed to load system TLS roots: ${std.text.show(e)}"),
+        }
+    }
+}
+
+priv fn tls_client_config(server_name: str, move roots: tls.TrustStore) -> tls.ClientConfig fails { Error } {
+    let parsed = try { tls.ServerName.parse(server_name)? }
+    let name = match move parsed {
+        .Ok(n) => n,
+        .Err(e) => fail Error.Config("invalid TLS server name: ${std.text.show(e)}"),
+    }
+    tls.ClientConfig { server_name: name, roots }
+}
+
+priv fn tls_handshake_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let seed_vec = match try { std.sys.Random.bytes(32)? } {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Io("failed to obtain TLS handshake entropy: ${std.text.show(e)}"),
+    }
+    if seed_vec.len() < 32 {
+        fail Error.Io("insufficient random bytes for TLS handshake")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0
+    while si < 32 {
+        seed[si] = seed_vec[si]
+        si = si + 1
+    }
+    seed
+}
+
+priv fn tls_drive_handshake(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    move hs0: tls.io.Handshake,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let hs = hs0
+    loop {
+        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+            hs.close()
+            fail Error.Timeout("TLS handshake timed out")
+        }
+        let step_res = try { hs.advance()? }
+        match move step_res {
+            .Err(e) => fail Error.Io("TLS handshake failed: ${std.text.show(e)}"),
+            .Ok(.Open { stream }) => return stream,
+            .Ok(.Waiting { hs: next }) => {
+                let want_read = !next.wants_write()
+                let ready_res = try { trans_wait_fd(mut poll, mut events, next.borrow_fd().raw_fd(), want_read, deadline_ns)? }
+                match move ready_res {
+                    .Ok(true) => hs = next,
+                    .Ok(false) => {
+                        next.close()
+                        fail Error.Timeout("TLS handshake timed out")
+                    }
+                    .Err(e) => {
+                        next.close()
+                        fail Error.Io(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Upgrades the transport's TCP socket to TLS 1.3 using the active `tls.Tls` backend.
 pub fn Transport.upgrade_tls(
     mut t: Transport,
@@ -746,66 +828,30 @@ pub fn Transport.upgrade_tls(
         .Some(f) => f,
         .None => fail Error.Config("TLS upgrade requires a raw TCP socket"),
     }
-    let roots_res: Result<tls.TrustStore, tls.Error> = if ca_file.len() > 0 {
-        let pem_res = try { std.sys.Fs.read_regular_bounded(ca_file, 4 * 1024 * 1024)? }
-        match move pem_res {
-            .Err(e) => {
-                std.sys.Net.close_quiet(move fd)
-                fail Error.Io("failed to read TLS CA file: ${std.text.show(e)}")
-            }
-            .Ok(pem) => {
-                let from_pem = try { tls.TrustStore.from_pem(pem.view_of())? }
-                match move from_pem {
-                    .Ok(r) => .Ok(r),
-                    .Err(e) => {
-                        std.sys.Net.close_quiet(move fd)
-                        fail Error.Auth("invalid TLS CA bundle: ${std.text.show(e)}")
-                    }
-                }
-            }
-        }
-    } else {
-        let sys = try { tls.TrustStore.system()? }
-        match move sys {
-            .Ok(r) => .Ok(r),
-            .Err(e) => {
-                std.sys.Net.close_quiet(move fd)
-                fail Error.Io("failed to load system TLS roots: ${std.text.show(e)}")
-            }
-        }
-    }
+    let roots_res: Result<tls.TrustStore, Error> = try { tls_load_roots(ca_file)? }
     let roots = match move roots_res {
         .Ok(r) => r,
         .Err(e) => {
             std.sys.Net.close_quiet(move fd)
-            fail Error.Io("TLS roots unavailable: ${std.text.show(e)}")
+            fail e
         }
     }
-    let name = match try { tls.ServerName.parse(server_name)? } {
-        .Ok(n) => n,
+    let cfg_res: Result<tls.ClientConfig, Error> = try { tls_client_config(server_name, move roots)? }
+    let cfg = match move cfg_res {
+        .Ok(c) => c,
         .Err(e) => {
             std.sys.Net.close_quiet(move fd)
-            fail Error.Config("invalid TLS server name: ${std.text.show(e)}")
+            fail e
         }
     }
-    let seed_vec = match try { std.sys.Random.bytes(32)? } {
-        .Ok(v) => v,
+    let seed_res: Result<[u8; 32], Error> = try { tls_handshake_seed()? }
+    let seed = match move seed_res {
+        .Ok(s) => s,
         .Err(e) => {
             std.sys.Net.close_quiet(move fd)
-            fail Error.Io("failed to obtain TLS handshake entropy: ${std.text.show(e)}")
+            fail e
         }
     }
-    if seed_vec.len() < 32 {
-        std.sys.Net.close_quiet(move fd)
-        fail Error.Io("insufficient random bytes for TLS handshake")
-    }
-    let seed: [u8; 32] = [0u8; 32]
-    let si: u64 = 0
-    while si < 32 {
-        seed[si] = seed_vec[si]
-        si = si + 1
-    }
-    let cfg = tls.ClientConfig { server_name: name, roots }
     let hs_res = try { tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())? }
     std.mem.volatile_zero(mut seed)
     let hs0 = match move hs_res {
@@ -833,39 +879,10 @@ pub fn Transport.upgrade_tls(
         fail Error.Io(std.text.show(err))
     }
     let events: Vec<std.sys.PollEvent> = []
-    let hs = hs0
-    loop {
-        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
-            hs.close()
-            fail Error.Timeout("TLS handshake timed out")
-        }
-        let step_res = try { hs.advance()? }
-        match move step_res {
-            .Err(e) => {
-                fail Error.Io("TLS handshake failed: ${std.text.show(e)}")
-            }
-            .Ok(.Open { stream }) => {
-                raw_put_tls(mut t.raw, move stream)
-                return
-            }
-            .Ok(.Waiting { hs: next }) => {
-                let want_read = !next.wants_write()
-                let ready_res = try { trans_wait_fd(mut poll, mut events, next.borrow_fd().raw_fd(), want_read, deadline_ns)? }
-                match move ready_res {
-                    .Ok(true) => {
-                        hs = next
-                    }
-                    .Ok(false) => {
-                        next.close()
-                        fail Error.Timeout("TLS handshake timed out")
-                    }
-                    .Err(e) => {
-                        next.close()
-                        fail Error.Io(std.text.show(e))
-                    }
-                }
-            }
-        }
+    let stream_res: Result<tls.io.Stream, Error> = try { tls_drive_handshake(mut poll, mut events, move hs0, deadline_ns)? }
+    match move stream_res {
+        .Ok(stream) => raw_put_tls(mut t.raw, move stream),
+        .Err(e) => fail e,
     }
 }
 
@@ -883,15 +900,23 @@ priv fn bytes_starts_with(buf: [u8], prefix: [u8]) -> bool {
     true
 }
 
-/// Performs the RFC 6455 client HTTP upgrade over the current (TCP or TLS) transport.
-pub fn Transport.upgrade_ws(
-    mut t: Transport,
-    host_header: str,
+priv fn trans_wait_upgrade(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    fd: i32,
+    want_read: bool,
     deadline_ns: u64,
-) -> () needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
-    if t.ws is .Some(_) {
-        return
+    timeout_msg: str,
+) -> () needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let w: Result<bool, Error> = try { trans_wait_fd(mut poll, mut events, fd, want_read, deadline_ns)? }
+    match move w {
+        .Ok(true) => (),
+        .Ok(false) => fail Error.Timeout(timeout_msg.clone()),
+        .Err(e) => fail Error.Io(std.text.show(e)),
     }
+}
+
+priv fn ws_build_request(host_header: str) -> (str, std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
     let key_vec = match try { std.sys.Random.bytes(16)? } {
         .Ok(v) => v,
         .Err(e) => fail Error.Io("failed to obtain WebSocket handshake entropy: ${std.text.show(e)}"),
@@ -912,7 +937,105 @@ pub fn Transport.upgrade_ws(
     req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
     req.push_str(key)
     req.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    (key, req)
+}
 
+priv fn ws_send_request(
+    mut t: Transport,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    req: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> () needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let sent: u64 = 0
+    while sent < req.len() {
+        match raw_try_send_from(mut t.raw, req, sent)? {
+            .Wrote(n) => sent = sent + n,
+            .Interrupted => (),
+            .WouldBlock => trans_wait_upgrade(mut poll, mut events, raw_fd(t.raw), false, deadline_ns, "WebSocket upgrade timed out")?,
+        }
+    }
+    while raw_wants_flush(t.raw) {
+        match raw_try_flush(mut t.raw)? {
+            .Done => break,
+            .Pending => trans_wait_upgrade(mut poll, mut events, raw_fd(t.raw), false, deadline_ns, "WebSocket upgrade timed out")?,
+        }
+    }
+}
+
+priv fn ws_read_upgrade_response(
+    mut t: Transport,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ns: u64,
+) -> (std.bytes.Bytes, u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let resp = std.bytes.Bytes.with_capacity(512)
+    let header_end: Option<u64> = .None
+    while true {
+        let b = resp.view_of()
+        let at = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if at < b.len() {
+            header_end = .Some(at + 4)
+            break
+        }
+        if resp.len() > 65536 {
+            fail Error.Protocol("WebSocket upgrade response headers too large")
+        }
+        match raw_try_recv(mut t.raw, mut resp, 65536)? {
+            .Data(_) => (),
+            .Interrupted => (),
+            .WouldBlock => trans_wait_upgrade(mut poll, mut events, raw_fd(t.raw), true, deadline_ns, "WebSocket upgrade timed out")?,
+            .Eof => fail Error.Closed,
+        }
+    }
+    let end = match header_end {
+        .Some(v) => v,
+        .None => fail Error.Protocol("WebSocket upgrade response incomplete"),
+    }
+    assert end <= resp.len()
+    (resp, end)
+}
+
+priv fn ws_validate_accept(key: str, resp: std.bytes.Bytes, end: u64) fails { Error } {
+    let resp_bytes = resp.view_of()
+    if !bytes_starts_with(resp_bytes, b"HTTP/1.1 101") {
+        fail Error.Protocol("WebSocket upgrade rejected")
+    }
+    let key_guid = std.text.concat(key, WS_GUID)
+    let key_guid_bytes: [u8] = key_guid
+    let digest = std.crypto.sha1(key_guid_bytes)
+    let expected_accept = base64_encode(digest[0..20])
+    let expected_bytes: [u8] = expected_accept
+    let accept_at = std.bytes.find(resp_bytes, 0, end, expected_bytes)
+    if accept_at >= end {
+        fail Error.Protocol("WebSocket accept key mismatch")
+    }
+}
+
+priv fn ws_seed_rng() -> u64 needs { std.sys.Random } fails { Error } {
+    let rng_vec = match try { std.sys.Random.bytes(8)? } {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Io("failed to seed WebSocket mask RNG: ${std.text.show(e)}"),
+    }
+    let rng: u64 = 0
+    let ri: u64 = 0
+    while ri < rng_vec.len() && ri < 8 {
+        rng = (rng << 8) | rng_vec[ri].to_u64()
+        ri = ri + 1
+    }
+    rng
+}
+
+/// Performs the RFC 6455 client HTTP upgrade over the current (TCP or TLS) transport.
+pub fn Transport.upgrade_ws(
+    mut t: Transport,
+    host_header: str,
+    deadline_ns: u64,
+) -> () needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if t.ws is .Some(_) {
+        return
+    }
+    let (key, req) = ws_build_request(host_header)?
     let poll = match try { std.sys.Poll.open()? } {
         .Ok(p) => p,
         .Err(e) => fail Error.Io(std.text.show(e)),
@@ -930,115 +1053,15 @@ pub fn Transport.upgrade_ws(
         fail Error.Io(std.text.show(err))
     }
     let events: Vec<std.sys.PollEvent> = []
-    // Send request.
-    let sent: u64 = 0
-    while sent < req.len() {
-        match raw_try_send_from(mut t.raw, req, sent)? {
-            .Wrote(n) => sent = sent + n,
-            .Interrupted => (),
-            .WouldBlock => {
-                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), false, deadline_ns)? }
-                match move w {
-                    .Ok(true) => (),
-                    .Ok(false) => {
-                        fail Error.Timeout("WebSocket upgrade timed out")
-                    }
-                    .Err(e) => {
-                        fail Error.Io(std.text.show(e))
-                    }
-                }
-            }
-        }
-    }
-    // Drain any queued TLS ciphertext carrying the request.
-    while raw_wants_flush(t.raw) {
-        match raw_try_flush(mut t.raw)? {
-            .Done => break,
-            .Pending => {
-                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), false, deadline_ns)? }
-                match move w {
-                    .Ok(true) => (),
-                    .Ok(false) => {
-                        fail Error.Timeout("WebSocket upgrade timed out")
-                    }
-                    .Err(e) => {
-                        fail Error.Io(std.text.show(e))
-                    }
-                }
-            }
-        }
-    }
-    // Read response headers.
-    let resp = std.bytes.Bytes.with_capacity(512)
-    let header_end: Option<u64> = .None
-    while true {
-        let b = resp.view_of()
-        let at = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
-        if at < b.len() {
-            header_end = .Some(at + 4)
-            break
-        }
-        if resp.len() > 65536 {
-            fail Error.Protocol("WebSocket upgrade response headers too large")
-        }
-        match raw_try_recv(mut t.raw, mut resp, 65536)? {
-            .Data(_) => (),
-            .Interrupted => (),
-            .WouldBlock => {
-                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), true, deadline_ns)? }
-                match move w {
-                    .Ok(true) => (),
-                    .Ok(false) => {
-                        fail Error.Timeout("WebSocket upgrade timed out")
-                    }
-                    .Err(e) => {
-                        fail Error.Io(std.text.show(e))
-                    }
-                }
-            }
-            .Eof => {
-                fail Error.Closed
-            }
-        }
-    }
-    let end_opt = header_end
-    let end = match end_opt {
-        .Some(v) => v,
-        .None => {
-            fail Error.Protocol("WebSocket upgrade response incomplete")
-        }
-    }
-    let resp_bytes = resp.view_of()
-    if !bytes_starts_with(resp_bytes, b"HTTP/1.1 101") {
-        fail Error.Protocol("WebSocket upgrade rejected")
-    }
-    let key_guid = std.text.concat(key, WS_GUID)
-    let key_guid_bytes: [u8] = key_guid
-    let digest = std.crypto.sha1(key_guid_bytes)
-    let expected_accept = base64_encode(digest[0..20])
-    let expected_bytes: [u8] = expected_accept
-    let accept_at = std.bytes.find(resp_bytes, 0, end, expected_bytes)
-    if accept_at >= end {
-        fail Error.Protocol("WebSocket accept key mismatch")
-    }
+    ws_send_request(mut t, mut poll, mut events, req, deadline_ns)?
+    let (resp, end) = ws_read_upgrade_response(mut t, mut poll, mut events, deadline_ns)?
+    ws_validate_accept(key, resp, end)?
     // Preserve any frame bytes coalesced after the HTTP headers.
     let leftover = std.bytes.Bytes.with_capacity(resp.len() - end)
     if resp.len() > end {
         leftover.push_bytes(resp.view_of()[end..resp.len()])
     }
-    resp.consume(end)
-    let rng_vec = match try { std.sys.Random.bytes(8)? } {
-        .Ok(v) => v,
-        .Err(e) => {
-            fail Error.Io("failed to seed WebSocket mask RNG: ${std.text.show(e)}")
-        }
-    }
-    let rng: u64 = 0
-    let ri: u64 = 0
-    while ri < rng_vec.len() && ri < 8 {
-        rng = (rng << 8) | rng_vec[ri].to_u64()
-        ri = ri + 1
-    }
+    let rng = ws_seed_rng()?
     t.ws = .Some(WsState {
         rx: leftover,
         out: std.bytes.Bytes.with_capacity(1024),

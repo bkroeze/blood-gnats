@@ -328,3 +328,38 @@ test "hot parse and encode paths allocate nothing on the heap" {
     let n = proto_hot_encode(mut out, payload)
     assert n == 56
 }
+
+@budget(max_heap_allocs: 0)
+priv fn proto_hot_parse_hmsg(buf: [u8]) -> u64 {
+    let acc: u64 = 0
+    match parse_frame(buf, 1024) {
+        .Frame(f) => {
+            acc = f.total + f.sid + (f.headers_to - f.headers_from) + (f.payload_to - f.payload_from)
+        }
+        _ => {
+            acc = 0
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proto_hot_encode_hpub(mut out: std.bytes.Bytes, headers: [u8], payload: [u8]) -> u64 {
+    out.clear()
+    encode_hpub(mut out, "bench.subject", "", headers, payload)
+    out.len()
+}
+
+test "hot HMSG parse and HPUB encode allocate nothing on the heap" {
+    let headers = b"X-Test: 1\r\n\r\n"
+    let payload = b"0123456789abcdef0123456789abcdef"
+    let wire = std.bytes.Bytes.new()
+    encode_hmsg(mut wire, "bench.subject", 42, "reply.x", headers, payload)
+    let data: [u8] = wire.view_of()
+    let acc = proto_hot_parse_hmsg(data)
+    assert acc > 0
+
+    let out = std.bytes.Bytes.with_capacity(128)
+    let n = proto_hot_encode_hpub(mut out, headers, payload)
+    assert n > 0
+}

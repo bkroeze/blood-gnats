@@ -47,6 +47,44 @@ test "NKey seed encode, decode, CRC validation, and public key derivation" {
     }
 }
 
+priv fn auth_b64url_val(c: u8) -> Option<u8> {
+    if c >= 65u8 && c <= 90u8 {
+        .Some(c - 65u8)
+    } else if c >= 97u8 && c <= 122u8 {
+        .Some(c - 97u8 + 26u8)
+    } else if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8 + 52u8)
+    } else if c == 45u8 {
+        .Some(62u8)
+    } else if c == 95u8 {
+        .Some(63u8)
+    } else {
+        .None
+    }
+}
+
+priv fn auth_b64url_decode(s: str) -> Vec<u8> fails { Error } {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let v = match auth_b64url_val(b[i]) {
+            .Some(v) => v,
+            .None => fail Error.Auth("invalid base64url"),
+        }
+        buf = ((buf << 6) | v.to_u32()) & 0xFFFFu32
+        bits = bits + 6u32
+        if bits >= 8u32 {
+            bits = bits - 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 test "NKey signing produces a verifiable Ed25519 signature" {
     provide { crypto.Unaudited } {
         let seed: [u8; 32] = [0u8; 32]
@@ -60,6 +98,16 @@ test "NKey signing produces a verifiable Ed25519 signature" {
         let nk = decode_nkey_seed(encoded)?
         assert sig.public_key == nk.public_key
         assert sig.signature_b64url.len() == 86
+        let sig_bytes = auth_b64url_decode(sig.signature_b64url)?
+        assert sig_bytes.len() == 64
+        let pk_raw = decode_nkey_public(nk.public_key)?
+        let pk = crypto.ed25519.PublicKey.new(pk_raw)
+        let sig_obj = match try { crypto.ed25519.Signature.from_bytes(sig_bytes.view_of())? } {
+            .Ok(s) => s,
+            .Err(_) => fail Error.Auth("invalid signature bytes"),
+        }
+        assert pk.verify(b"server-nonce", sig_obj)
+        assert !pk.verify(b"wrong-nonce", sig_obj)
     }
 }
 

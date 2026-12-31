@@ -185,228 +185,261 @@ pub fn parse_frame(buf: [u8], max_payload: u64) -> ParseResult {
     let verb = buf[0..verb_end]
 
     if eq_lit(verb, 0, verb_end, "PING") {
-        if skip_ws(buf, verb_end, line_end) != line_end {
-            return .Malformed(.BadLine)
-        }
-        let f = base_frame(.Ping)
-        f.line_end = next_line
-        f.total = next_line
-        return .Frame(f)
+        return parse_simple_frame(buf, verb_end, line_end, next_line, .Ping)
     }
     if eq_lit(verb, 0, verb_end, "PONG") {
-        if skip_ws(buf, verb_end, line_end) != line_end {
-            return .Malformed(.BadLine)
-        }
-        let f = base_frame(.Pong)
-        f.line_end = next_line
-        f.total = next_line
-        return .Frame(f)
+        return parse_simple_frame(buf, verb_end, line_end, next_line, .Pong)
     }
     if eq_lit(verb, 0, verb_end, "+OK") {
-        if skip_ws(buf, verb_end, line_end) != line_end {
-            return .Malformed(.BadLine)
-        }
-        let f = base_frame(.Ok)
-        f.line_end = next_line
-        f.total = next_line
-        return .Frame(f)
+        return parse_simple_frame(buf, verb_end, line_end, next_line, .Ok)
     }
     if eq_lit(verb, 0, verb_end, "-ERR") {
-        let msg_from = skip_ws(buf, verb_end, line_end)
-        let msg_to = trim_ws_to(buf, msg_from, line_end)
-        let f = base_frame(.Err)
-        f.line_end = next_line
-        f.payload_from = msg_from
-        f.payload_to = msg_to
-        f.total = next_line
-        return .Frame(f)
+        return parse_err_frame(buf, verb_end, line_end, next_line)
     }
     if eq_lit(verb, 0, verb_end, "INFO") {
-        let json_from = skip_ws(buf, verb_end, line_end)
-        let json_to = trim_ws_to(buf, json_from, line_end)
-        if json_from >= json_to {
-            return .Malformed(.BadLine)
-        }
-        let f = base_frame(.Info)
-        f.line_end = next_line
-        f.payload_from = json_from
-        f.payload_to = json_to
-        f.total = next_line
-        return .Frame(f)
+        return parse_info_frame(buf, verb_end, line_end, next_line)
     }
     if eq_lit(verb, 0, verb_end, "MSG") {
-        let pos = skip_ws(buf, verb_end, line_end)
-        let subj_from = pos
-        let subj_to = scan_tok(buf, subj_from, line_end)
-        if subj_from >= subj_to {
-            return .Malformed(.BadLine)
-        }
-        pos = skip_ws(buf, subj_to, line_end)
-        let sid_from = pos
-        let sid_to = scan_tok(buf, sid_from, line_end)
-        if sid_from >= sid_to {
-            return .Malformed(.BadLine)
-        }
-        let sid = match parse_u64_ascii(buf, sid_from, sid_to) {
-            .Some(v) => v,
-            .None => return .Malformed(.BadNumber),
-        }
-        pos = skip_ws(buf, sid_to, line_end)
-        let t3_from = pos
-        let t3_to = scan_tok(buf, t3_from, line_end)
-        if t3_from >= t3_to {
-            return .Malformed(.BadLine)
-        }
-        let after3 = skip_ws(buf, t3_to, line_end)
-        let reply_from: u64 = 0
-        let reply_to: u64 = 0
-        let has_reply = false
-        let size_from = t3_from
-        let size_to = t3_to
-        if after3 < line_end {
-            // t3 was the reply subject; the next token is the payload size.
-            reply_from = t3_from
-            reply_to = t3_to
-            has_reply = true
-            size_from = after3
-            size_to = scan_tok(buf, size_from, line_end)
-            if size_from >= size_to || skip_ws(buf, size_to, line_end) != line_end {
-                return .Malformed(.BadLine)
-            }
-        } else if after3 != line_end {
-            return .Malformed(.BadLine)
-        }
-        let size = match parse_u64_ascii(buf, size_from, size_to) {
-            .Some(v) => v,
-            .None => return .Malformed(.BadNumber),
-        }
-        if size > max_payload || size > (std.u64.MAX - 2) {
-            return .Malformed(.PayloadTooLarge)
-        }
-        let need = size + 2
-        if n - next_line < need {
-            return .NeedMore
-        }
-        let payload_from = next_line
-        let payload_to = next_line + size
-        if buf[payload_to] != CR || buf[payload_to + 1] != LF {
-            return .Malformed(.BadCrlf)
-        }
-        let f = base_frame(.Msg)
-        f.line_end = next_line
-        f.subject_from = subj_from
-        f.subject_to = subj_to
-        f.sid = sid
-        f.reply_from = reply_from
-        f.reply_to = reply_to
-        f.has_reply = has_reply
-        f.payload_from = payload_from
-        f.payload_to = payload_to
-        f.total = payload_to + 2
-        return .Frame(f)
+        return parse_msg_frame(buf, n, verb_end, line_end, next_line, max_payload)
     }
     if eq_lit(verb, 0, verb_end, "HMSG") {
-        let pos = skip_ws(buf, verb_end, line_end)
-        let subj_from = pos
-        let subj_to = scan_tok(buf, subj_from, line_end)
-        if subj_from >= subj_to {
-            return .Malformed(.BadLine)
-        }
-        pos = skip_ws(buf, subj_to, line_end)
-        let sid_from = pos
-        let sid_to = scan_tok(buf, sid_from, line_end)
-        if sid_from >= sid_to {
-            return .Malformed(.BadLine)
-        }
-        let sid = match parse_u64_ascii(buf, sid_from, sid_to) {
-            .Some(v) => v,
-            .None => return .Malformed(.BadNumber),
-        }
-        pos = skip_ws(buf, sid_to, line_end)
-        let t3_from = pos
-        let t3_to = scan_tok(buf, t3_from, line_end)
-        if t3_from >= t3_to {
-            return .Malformed(.BadLine)
-        }
-        let after3 = skip_ws(buf, t3_to, line_end)
-        if after3 >= line_end {
-            return .Malformed(.BadLine)
-        }
-        let t4_from = after3
-        let t4_to = scan_tok(buf, t4_from, line_end)
-        if t4_from >= t4_to {
-            return .Malformed(.BadLine)
-        }
-        let after4 = skip_ws(buf, t4_to, line_end)
-        let reply_from: u64 = 0
-        let reply_to: u64 = 0
-        let has_reply = false
-        let hdr_from: u64 = 0
-        let hdr_to: u64 = 0
-        let total_from: u64 = 0
-        let total_to: u64 = 0
-        if after4 == line_end {
-            // No reply: subject sid hdr_len total_len.
-            hdr_from = t3_from
-            hdr_to = t3_to
-            total_from = t4_from
-            total_to = t4_to
-        } else {
-            // Reply present: subject sid reply hdr_len total_len.
-            reply_from = t3_from
-            reply_to = t3_to
-            has_reply = true
-            hdr_from = t4_from
-            hdr_to = t4_to
-            total_from = after4
-            total_to = scan_tok(buf, total_from, line_end)
-            if total_from >= total_to || skip_ws(buf, total_to, line_end) != line_end {
-                return .Malformed(.BadLine)
-            }
-        }
-        let hdr_len = match parse_u64_ascii(buf, hdr_from, hdr_to) {
-            .Some(v) => v,
-            .None => return .Malformed(.BadNumber),
-        }
-        let total_len = match parse_u64_ascii(buf, total_from, total_to) {
-            .Some(v) => v,
-            .None => return .Malformed(.BadNumber),
-        }
-        if hdr_len == 0 || hdr_len > total_len {
-            return .Malformed(.BadLine)
-        }
-        if total_len > max_payload || total_len > (std.u64.MAX - 2) {
-            return .Malformed(.PayloadTooLarge)
-        }
-        let need = total_len + 2
-        if n - next_line < need {
-            return .NeedMore
-        }
-        let headers_from = next_line
-        let headers_to = next_line + hdr_len
-        let payload_from = headers_to
-        let payload_to = next_line + total_len
-        if buf[payload_to] != CR || buf[payload_to + 1] != LF {
-            return .Malformed(.BadCrlf)
-        }
-        let f = base_frame(.Hmsg)
-        f.line_end = next_line
-        f.subject_from = subj_from
-        f.subject_to = subj_to
-        f.sid = sid
-        f.reply_from = reply_from
-        f.reply_to = reply_to
-        f.has_reply = has_reply
-        f.headers_from = headers_from
-        f.headers_to = headers_to
-        f.has_headers = true
-        f.payload_from = payload_from
-        f.payload_to = payload_to
-        f.total = payload_to + 2
-        return .Frame(f)
+        return parse_hmsg_frame(buf, n, verb_end, line_end, next_line, max_payload)
     }
 
     .Malformed(.UnknownVerb)
+}
+
+priv fn parse_simple_frame(
+    buf: [u8],
+    verb_end: u64,
+    line_end: u64,
+    next_line: u64,
+    kind: FrameKind,
+) -> ParseResult {
+    if skip_ws(buf, verb_end, line_end) != line_end {
+        return .Malformed(.BadLine)
+    }
+    assert next_line <= buf.len()
+    let f = base_frame(kind)
+    f.line_end = next_line
+    f.total = next_line
+    .Frame(f)
+}
+
+priv fn parse_err_frame(buf: [u8], verb_end: u64, line_end: u64, next_line: u64) -> ParseResult {
+    let msg_from = skip_ws(buf, verb_end, line_end)
+    let msg_to = trim_ws_to(buf, msg_from, line_end)
+    let f = base_frame(.Err)
+    f.line_end = next_line
+    f.payload_from = msg_from
+    f.payload_to = msg_to
+    f.total = next_line
+    assert f.total <= buf.len()
+    .Frame(f)
+}
+
+priv fn parse_info_frame(buf: [u8], verb_end: u64, line_end: u64, next_line: u64) -> ParseResult {
+    let json_from = skip_ws(buf, verb_end, line_end)
+    let json_to = trim_ws_to(buf, json_from, line_end)
+    if json_from >= json_to {
+        return .Malformed(.BadLine)
+    }
+    let f = base_frame(.Info)
+    f.line_end = next_line
+    f.payload_from = json_from
+    f.payload_to = json_to
+    f.total = next_line
+    assert f.total <= buf.len()
+    .Frame(f)
+}
+
+priv fn parse_msg_frame(
+    buf: [u8],
+    n: u64,
+    verb_end: u64,
+    line_end: u64,
+    next_line: u64,
+    max_payload: u64,
+) -> ParseResult {
+    let pos = skip_ws(buf, verb_end, line_end)
+    let subj_from = pos
+    let subj_to = scan_tok(buf, subj_from, line_end)
+    if subj_from >= subj_to {
+        return .Malformed(.BadLine)
+    }
+    pos = skip_ws(buf, subj_to, line_end)
+    let sid_from = pos
+    let sid_to = scan_tok(buf, sid_from, line_end)
+    if sid_from >= sid_to {
+        return .Malformed(.BadLine)
+    }
+    let sid = match parse_u64_ascii(buf, sid_from, sid_to) {
+        .Some(v) => v,
+        .None => return .Malformed(.BadNumber),
+    }
+    pos = skip_ws(buf, sid_to, line_end)
+    let t3_from = pos
+    let t3_to = scan_tok(buf, t3_from, line_end)
+    if t3_from >= t3_to {
+        return .Malformed(.BadLine)
+    }
+    let after3 = skip_ws(buf, t3_to, line_end)
+    let reply_from: u64 = 0
+    let reply_to: u64 = 0
+    let has_reply = false
+    let size_from = t3_from
+    let size_to = t3_to
+    if after3 < line_end {
+        // t3 was the reply subject; the next token is the payload size.
+        reply_from = t3_from
+        reply_to = t3_to
+        has_reply = true
+        size_from = after3
+        size_to = scan_tok(buf, size_from, line_end)
+        if size_from >= size_to || skip_ws(buf, size_to, line_end) != line_end {
+            return .Malformed(.BadLine)
+        }
+    } else if after3 != line_end {
+        return .Malformed(.BadLine)
+    }
+    let size = match parse_u64_ascii(buf, size_from, size_to) {
+        .Some(v) => v,
+        .None => return .Malformed(.BadNumber),
+    }
+    if size > max_payload || size > (std.u64.MAX - 2) {
+        return .Malformed(.PayloadTooLarge)
+    }
+    let need = size + 2
+    if n - next_line < need {
+        return .NeedMore
+    }
+    let payload_from = next_line
+    let payload_to = next_line + size
+    if buf[payload_to] != CR || buf[payload_to + 1] != LF {
+        return .Malformed(.BadCrlf)
+    }
+    let f = base_frame(.Msg)
+    f.line_end = next_line
+    f.subject_from = subj_from
+    f.subject_to = subj_to
+    f.sid = sid
+    f.reply_from = reply_from
+    f.reply_to = reply_to
+    f.has_reply = has_reply
+    f.payload_from = payload_from
+    f.payload_to = payload_to
+    f.total = payload_to + 2
+    assert f.total <= n
+    .Frame(f)
+}
+
+priv fn parse_hmsg_frame(
+    buf: [u8],
+    n: u64,
+    verb_end: u64,
+    line_end: u64,
+    next_line: u64,
+    max_payload: u64,
+) -> ParseResult {
+    let pos = skip_ws(buf, verb_end, line_end)
+    let subj_from = pos
+    let subj_to = scan_tok(buf, subj_from, line_end)
+    if subj_from >= subj_to {
+        return .Malformed(.BadLine)
+    }
+    pos = skip_ws(buf, subj_to, line_end)
+    let sid_from = pos
+    let sid_to = scan_tok(buf, sid_from, line_end)
+    if sid_from >= sid_to {
+        return .Malformed(.BadLine)
+    }
+    let sid = match parse_u64_ascii(buf, sid_from, sid_to) {
+        .Some(v) => v,
+        .None => return .Malformed(.BadNumber),
+    }
+    pos = skip_ws(buf, sid_to, line_end)
+    let t3_from = pos
+    let t3_to = scan_tok(buf, t3_from, line_end)
+    if t3_from >= t3_to {
+        return .Malformed(.BadLine)
+    }
+    let after3 = skip_ws(buf, t3_to, line_end)
+    if after3 >= line_end {
+        return .Malformed(.BadLine)
+    }
+    let t4_from = after3
+    let t4_to = scan_tok(buf, t4_from, line_end)
+    if t4_from >= t4_to {
+        return .Malformed(.BadLine)
+    }
+    let after4 = skip_ws(buf, t4_to, line_end)
+    let reply_from: u64 = 0
+    let reply_to: u64 = 0
+    let has_reply = false
+    let hdr_from: u64 = 0
+    let hdr_to: u64 = 0
+    let total_from: u64 = 0
+    let total_to: u64 = 0
+    if after4 == line_end {
+        // No reply: subject sid hdr_len total_len.
+        hdr_from = t3_from
+        hdr_to = t3_to
+        total_from = t4_from
+        total_to = t4_to
+    } else {
+        // Reply present: subject sid reply hdr_len total_len.
+        reply_from = t3_from
+        reply_to = t3_to
+        has_reply = true
+        hdr_from = t4_from
+        hdr_to = t4_to
+        total_from = after4
+        total_to = scan_tok(buf, total_from, line_end)
+        if total_from >= total_to || skip_ws(buf, total_to, line_end) != line_end {
+            return .Malformed(.BadLine)
+        }
+    }
+    let hdr_len = match parse_u64_ascii(buf, hdr_from, hdr_to) {
+        .Some(v) => v,
+        .None => return .Malformed(.BadNumber),
+    }
+    let total_len = match parse_u64_ascii(buf, total_from, total_to) {
+        .Some(v) => v,
+        .None => return .Malformed(.BadNumber),
+    }
+    if hdr_len == 0 || hdr_len > total_len {
+        return .Malformed(.BadLine)
+    }
+    if total_len > max_payload || total_len > (std.u64.MAX - 2) {
+        return .Malformed(.PayloadTooLarge)
+    }
+    let need = total_len + 2
+    if n - next_line < need {
+        return .NeedMore
+    }
+    let headers_from = next_line
+    let headers_to = next_line + hdr_len
+    let payload_from = headers_to
+    let payload_to = next_line + total_len
+    if buf[payload_to] != CR || buf[payload_to + 1] != LF {
+        return .Malformed(.BadCrlf)
+    }
+    let f = base_frame(.Hmsg)
+    f.line_end = next_line
+    f.subject_from = subj_from
+    f.subject_to = subj_to
+    f.sid = sid
+    f.reply_from = reply_from
+    f.reply_to = reply_to
+    f.has_reply = has_reply
+    f.headers_from = headers_from
+    f.headers_to = headers_to
+    f.has_headers = true
+    f.payload_from = payload_from
+    f.payload_to = payload_to
+    f.total = payload_to + 2
+    assert f.total <= n
+    .Frame(f)
 }
 
 /// Returns the subject span of a MSG/HMSG frame.

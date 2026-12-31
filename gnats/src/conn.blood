@@ -59,6 +59,7 @@ pub linear struct Conn {
     priv inbox: std.sync.Channel<Msg>,
     priv inbox_seq: u64,
     priv subs: Vec<SubEntry>,
+    priv sub_slots: Vec<u64>,
     priv next_sid: u64,
     priv max_payload: u64,
     priv info: ServerInfo,
@@ -329,6 +330,80 @@ priv fn can_reconnect(c: Conn, e: Error) -> bool {
     false
 }
 
+priv fn conn_reconnect_prepare(mut c: Conn, attempt: u64) needs { std.sys.Clock } {
+    assert attempt > 0u64
+    c.reconnect_attempts = attempt
+    c.connected = false
+    c.rx.clear()
+    c.info_received = false
+    c.pongs_received = 0
+    c.pings_out = 0
+    c.tx_pos = 0
+    c.tx_control = false
+    if c.tx.len() > 0u64 {
+        c.retry_pending.clear()
+        c.retry_pending.push_bytes(c.tx.view_of())
+        c.tx.clear()
+    }
+    if c.opts.reconnect_wait_ms > 0 {
+        let base = c.opts.reconnect_wait_ms
+        let span = base / 4u64 + 1u64
+        let jitter = std.rand.splitmix_mix(std.u64.saturating_mul(attempt, 0x9e3779b97f4a7c15u64)) % span
+        let wait_ms = base + jitter
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+    }
+    if c.servers.len() > 0 {
+        c.server_idx = (c.server_idx + 1u64) % c.servers.len()
+    }
+}
+
+priv fn conn_reconnect_attempt(mut c: Conn) -> bool needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } {
+    let deadline = deadline_after_ms(c.opts.connect_timeout_ms)
+    let dial: Result<Transport, Error> = try { Transport.dial(c.servers[c.server_idx].host, c.servers[c.server_idx].port, deadline)? }
+    match move dial {
+        .Err(_) => return false,
+        .Ok(new_tr) => {
+            let old_tr = std.mem.replace(mut c.transport, new_tr)
+            let old_fd = Transport.raw_fd(old_tr)
+            std.sys.Poll.deregister(mut c.poll, old_fd) ?? ()
+            Transport.close(move old_tr)
+            let new_fd = Transport.raw_fd(c.transport)
+            let reg: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.register(
+                    mut c.poll,
+                    new_fd,
+                    std.sys.Token { raw: 1 },
+                    std.sys.Interest.of(.Readable),
+                )?
+            }
+            if reg is .Err(_) {
+                return false
+            }
+            let nb: Result<(), Error> = try { Transport.set_nonblocking(c.transport)? }
+            if nb is .Err(_) {
+                return false
+            }
+            let hs: Result<(), Error> = try { handshake(mut c)? }
+            if hs is .Err(_) {
+                return false
+            }
+            if c.tx.len() == 0 && c.retry_pending.len() > 0 {
+                c.tx.push_bytes(c.retry_pending.view_of())
+                c.tx_pos = 0
+                let fl: Result<(), Error> = try { write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))? }
+                if fl is .Err(_) {
+                    c.connected = false
+                    return false
+                }
+            }
+            c.retry_pending.clear()
+            c.reconnects = c.reconnects + 1u64
+            c.reconnect_attempts = 0
+            true
+        }
+    }
+}
+
 priv fn conn_reconnect(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
     if !c.opts.reconnect {
         fail Error.Closed
@@ -339,87 +414,10 @@ priv fn conn_reconnect(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Cloc
         if max_attempts > 0 && attempt >= max_attempts {
             fail Error.ReconnectExhausted
         }
-        attempt = attempt + 1
-        c.reconnect_attempts = attempt
-        c.connected = false
-        c.rx.clear()
-        c.info_received = false
-        c.pongs_received = 0
-        c.pings_out = 0
-        c.tx_pos = 0
-        c.tx_control = false
-        if c.tx.len() > 0u64 {
-            c.retry_pending.clear()
-            c.retry_pending.push_bytes(c.tx.view_of())
-            c.tx.clear()
-        }
-        if c.opts.reconnect_wait_ms > 0 {
-            let base = c.opts.reconnect_wait_ms
-            let span = base / 4 + 1
-            let jitter = std.rand.splitmix_mix(std.u64.saturating_mul(attempt, 0x9e3779b97f4a7c15u64)) % span
-            let wait_ms = base + jitter
-            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-        }
-        if c.servers.len() > 0 {
-            c.server_idx = (c.server_idx + 1) % c.servers.len()
-        }
-        let deadline = deadline_after_ms(c.opts.connect_timeout_ms)
-        let dial: Result<Transport, Error> = try { Transport.dial(c.servers[c.server_idx].host, c.servers[c.server_idx].port, deadline)? }
-        match move dial {
-            .Err(_) => (),
-            .Ok(new_tr) => {
-                let old_tr = std.mem.replace(mut c.transport, new_tr)
-                let old_fd = Transport.raw_fd(old_tr)
-                std.sys.Poll.deregister(mut c.poll, old_fd) ?? ()
-                Transport.close(move old_tr)
-                let new_fd = Transport.raw_fd(c.transport)
-                let reg: Result<(), std.sys.IoError> = try {
-                    std.sys.Poll.register(
-                        mut c.poll,
-                        new_fd,
-                        std.sys.Token { raw: 1 },
-                        std.sys.Interest.of(.Readable),
-                    )?
-                }
-                match move reg {
-                    .Err(_) => (),
-                    .Ok(_) => {
-                        let nb: Result<(), Error> = try { Transport.set_nonblocking(c.transport)? }
-                        match move nb {
-                            .Err(_) => (),
-                            .Ok(_) => {
-                                let hs: Result<(), Error> = try { handshake(mut c)? }
-                                match move hs {
-                                    .Err(_) => (),
-                                    .Ok(_) => {
-                                        if c.tx.len() == 0 && c.retry_pending.len() > 0 {
-                                            c.tx.push_bytes(c.retry_pending.view_of())
-                                            c.tx_pos = 0
-                                            let fl: Result<(), Error> = try { write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))? }
-                                            match move fl {
-                                                .Ok(_) => {
-                                                    c.retry_pending.clear()
-                                                    c.reconnects = c.reconnects + 1
-                                                    c.reconnect_attempts = 0
-                                                    return
-                                                }
-                                                .Err(_) => {
-                                                    c.connected = false
-                                                }
-                                            }
-                                        } else {
-                                            c.retry_pending.clear()
-                                            c.reconnects = c.reconnects + 1
-                                            c.reconnect_attempts = 0
-                                            return
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        attempt = attempt + 1u64
+        conn_reconnect_prepare(mut c, attempt)
+        if conn_reconnect_attempt(mut c) {
+            return
         }
     }
 }
@@ -534,6 +532,29 @@ priv fn apply_info(mut c: Conn, move info: ServerInfo) {
     c.info = move info
 }
 
+priv fn conn_sub_index(c: Conn, sid: u64) -> Option<u64> {
+    if sid >= c.sub_slots.len() {
+        return .None
+    }
+    let slot = c.sub_slots[sid]
+    if slot == 0u64 {
+        .None
+    } else {
+        .Some(slot - 1u64)
+    }
+}
+
+priv fn conn_set_sub_slot(mut c: Conn, sid: u64, index: u64) {
+    assert index < c.subs.len()
+    if c.sub_slots.len() <= sid {
+        c.sub_slots.reserve((sid + 1u64) - c.sub_slots.len())
+        while c.sub_slots.len() <= sid {
+            c.sub_slots.push(0u64)
+        }
+    }
+    c.sub_slots[sid] = index + 1u64
+}
+
 priv fn conn_deliver(mut c: Conn, sid: u64, move msg: Msg) {
     if sid == MUX_SID {
         match c.inbox.try_send(move msg) {
@@ -543,16 +564,7 @@ priv fn conn_deliver(mut c: Conn, sid: u64, move msg: Msg) {
         }
         return
     }
-    let idx: Option<u64> = .None
-    let i: u64 = 0
-    while i < c.subs.len() {
-        if c.subs[i].sid == sid {
-            idx = .Some(i)
-            break
-        }
-        i = i + 1
-    }
-    if idx is .Some(at) {
+    if conn_sub_index(c, sid) is .Some(at) {
         let res = c.subs[at].sink.try_send(move msg)
         match res {
             .Ok(_) => {
@@ -813,6 +825,7 @@ pub fn connect(
         inbox: std.sync.Channel.new<Msg>(inbox_cap),
         inbox_seq: 0,
         subs: [],
+        sub_slots: [],
         next_sid: 2,
         max_payload: 1048576,
         info: ServerInfo.empty(),

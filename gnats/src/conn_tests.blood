@@ -49,13 +49,9 @@ priv fn test_spawn_server(port: u16, argv: Vec<str>) -> TestServer needs { std.s
     fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
 }
 
-priv fn test_start_server(extra: Vec<str>) -> TestServer needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
-    let port = test_pick_port()?
-    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64())]
-    for a in extra {
-        argv.push(a.clone())
-    }
-    test_spawn_server(port, argv)?
+priv fn test_start_server(extra: Vec<str>) -> TestServer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (port, child) = test_nats_start(extra)?
+    TestServer { port, child }
 }
 
 priv fn test_start_server_config(port: u16, config_path: str) -> TestServer needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
@@ -600,7 +596,6 @@ test "TLS server authentication works with live nats-server" {
         std.sys.Fs.write_atomic(ca_path, ca_bytes)?
         std.sys.Fs.write_atomic(cert_path, cert_bytes)?
         std.sys.Fs.write_atomic(key_path, key_bytes)?
-
         let srv = test_start_server(["--tls", "--tlscert", cert_path.clone(), "--tlskey", key_path.clone()])?
         defer srv.abort()
         let port = srv.port()
@@ -640,11 +635,29 @@ test "TLS server authentication works with live nats-server" {
         // Wrong server name must fail certificate verification.
         let bad = try { connect("tls://127.0.0.1:${port}", Options.default().with_tls_ca_file(ca_path).with_tls_server_name("wrong.example"))? }
         match bad {
-            .Err(_) => assert true,
+            .Err(Error.Io(_)) => assert true,
+            .Err(Error.Auth(_)) => assert true,
+            .Err(Error.Protocol(_)) => assert true,
+            .Err(e) => fail e,
             .Ok(bad_c) => {
                 Conn.close(move bad_c)
                 assert false
-            }
+            },
+        }
+
+        // A wrong/invalid CA bundle must fail before a TLS connection is trusted.
+        let wrong_ca_path = std.text.concat(tmp.path(), "/wrong-ca.pem")
+        let wrong_ca_bytes: [u8] = "not a certificate\n"
+        std.sys.Fs.write_atomic(wrong_ca_path, wrong_ca_bytes)?
+        let bad_ca = try { connect("tls://127.0.0.1:${port}", Options.default().with_tls_ca_file(wrong_ca_path))? }
+        match bad_ca {
+            .Err(Error.Auth(_)) => assert true,
+            .Err(Error.Io(_)) => assert true,
+            .Err(e) => fail e,
+            .Ok(bad_c) => {
+                Conn.close(move bad_c)
+                assert false
+            },
         }
     }
 }
@@ -1142,6 +1155,29 @@ priv fn hmsg_wedge_client(port: u16) -> u64 needs { crypto.Crypto, tls.Tls, std.
             0u64
         }
         .None => fail Error.Protocol("valid MSG was not delivered after malformed HMSG"),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn conn_hot_publish(mut c: Conn, payload: [u8]) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let res: Result<(), Error> = try { Conn.publish(mut c, "bench.subject", payload)? }
+    match move res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+@timeout(ms: 5000)
+test "Conn.publish hot path allocates nothing on the heap" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let opts = Options.default().with_auto_flush_bytes(0)
+        let c = connect(test_url(port), opts)?
+        defer Conn.close(move c)
+        conn_hot_publish(mut c, b"0123456789abcdef0123456789abcdef")
+        Conn.flush(mut c)?
     }
 }
 
