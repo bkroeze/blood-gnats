@@ -37,7 +37,7 @@ priv fn micro_test_server_task(url: str, ready: std.sync.Channel<u64>) -> u64 ne
     let srv = match move srv_res {
         .Ok(v) => v,
         .Err(_) => {
-            Sub.close(move echo_sub)
+            Conn.unsubscribe_quiet(mut c, move echo_sub)
             Conn.close(move c)
             return 4u64
         }
@@ -63,8 +63,8 @@ priv fn micro_test_server_task(url: str, ready: std.sync.Channel<u64>) -> u64 ne
             .None => (),
         }
     }
-    MicroServer.close(move srv)
-    Sub.close(move echo_sub)
+    MicroServer.close(move srv, mut c)
+    Conn.unsubscribe_quiet(mut c, move echo_sub)
     Conn.close(move c)
     0u64
 }

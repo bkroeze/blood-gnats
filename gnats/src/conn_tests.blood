@@ -107,7 +107,7 @@ test "connect handshake, publish, subscribe, headers and auto-unsub" {
         match r1 {
             .Ok(_) => Conn.unsubscribe(mut c, move sub)?,
             .Err(e) => {
-                Sub.close(move sub)
+                Sub.release_local(move sub)
                 fail e
             }
         }
@@ -129,7 +129,7 @@ test "connect handshake, publish, subscribe, headers and auto-unsub" {
             }
             ()
         }
-        Sub.close(move au)
+        Sub.release_local(move au)
         match r2 {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -277,7 +277,7 @@ test "scoped for_each handler consumes messages and returns at max_msgs" {
             assert count == 2
             ()
         }
-        Sub.close(move s)
+        Sub.release_local(move s)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -385,9 +385,9 @@ test "pool failover reconnects, resubscribes, and flushes pending publishes" {
         assert Conn.current_server_url(c).contains(std.text.show(portA.to_u64()))
 
         let own = Conn.subscribe(mut c, "own.resub")?
-        defer Sub.close(move own)
+        defer Sub.release_local(move own)
         let s2 = Conn.subscribe(mut c2, "failover.pending")?
-        defer Sub.close(move s2)
+        defer Sub.release_local(move s2)
         Conn.flush(mut c2)?
 
         Conn.publish(mut c, "failover.pending", b"survived")?
@@ -452,7 +452,7 @@ test "ping timeout reconnects after max_pings_out is exceeded" {
             assert m.payload == b"ok"
             ()
         }
-        Sub.close(move s)
+        Sub.release_local(move s)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -483,7 +483,7 @@ test "graceful drain flushes publishes and delivers queued messages before closi
         match pub_res {
             .Ok(_) => (),
             .Err(e) => {
-                Sub.close(move sub)
+                Sub.release_local(move sub)
                 Conn.close(move c)
                 fail e
             }
@@ -498,7 +498,7 @@ test "graceful drain flushes publishes and delivers queued messages before closi
         }
         assert got == 3
         assert Sub.is_closed(sub)
-        Sub.close(move sub)
+        Sub.release_local(move sub)
         match move drain_res {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -562,7 +562,7 @@ test "NKey auth works with live nats-server and rejects unknown keys" {
             assert m.payload == b"verified"
             ()
         }
-        Sub.close(move sub)
+        Sub.release_local(move sub)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -613,7 +613,7 @@ test "TLS server authentication works with live nats-server" {
             assert m.payload == b"encrypted"
             ()
         }
-        Sub.close(move sub)
+        Sub.release_local(move sub)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -718,7 +718,7 @@ test "WebSocket ws and wss transport work with live nats-server" {
             assert m3.payload == b"hdr"
             ()
         }
-        Sub.close(move sub)
+        Sub.release_local(move sub)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -745,7 +745,7 @@ test "WebSocket ws and wss transport work with live nats-server" {
             assert m.payload == b"secure-ws"
             ()
         }
-        Sub.close(move sub2)
+        Sub.release_local(move sub2)
         match r2 {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -778,7 +778,7 @@ test "JWT creds authentication works with live operator-mode nats-server" {
             assert m.payload == b"jwt-ok"
             ()
         }
-        Sub.close(move sub)
+        Sub.release_local(move sub)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -809,7 +809,7 @@ test "queue group delivers each message to one member" {
         let s2 = match s2_res {
             .Ok(s) => s,
             .Err(e) => {
-                Sub.close(move s1)
+                Sub.release_local(move s1)
                 fail e
             }
         }
@@ -1045,7 +1045,7 @@ test "poll with zero timeout performs a non-blocking socket read" {
         let c2 = connect(test_url(port), Options.default())?
         defer Conn.close(move c2)
         let sub = Conn.subscribe(mut c, "poll.zero")?
-        defer Sub.close(move sub)
+        defer Sub.release_local(move sub)
         Conn.flush(mut c)?
         Conn.publish(mut c2, "poll.zero", b"x")?
         Conn.flush(mut c2)?
@@ -1135,7 +1135,7 @@ priv fn hmsg_wedge_client(port: u16) -> u64 needs { crypto.Crypto, tls.Tls, std.
     let c = connect(test_url(port), Options.default())?
     defer Conn.close(move c)
     let sub = Conn.subscribe(mut c, "gut")?
-    defer Sub.close(move sub)
+    defer Sub.release_local(move sub)
     let first: Result<u64, Error> = try { Conn.poll(mut c, .Some(1_000_000_000))? }
     match move first {
         .Err(Error.Protocol(_)) => (),

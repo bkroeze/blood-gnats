@@ -125,7 +125,7 @@ test "AWS-LC backend drives gnats TLS, crypto, and Ed25519 verification" {
             assert m.payload == b"aws-lc"
             ()
         }
-        gnats.Sub.close(move s)
+        gnats.Conn.unsubscribe_quiet(mut c, move s)
         match r {
             .Ok(_) => (),
             .Err(e) => fail e,

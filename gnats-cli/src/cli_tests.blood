@@ -128,7 +128,7 @@ priv fn cli_echo_responder(url: str, subject: str, max_msgs: u64, ready: std.syn
         }
         ()
     }
-    gnats.Sub.close(move sub)
+    gnats.Sub.release_local(move sub)
     gnats.Conn.close(move conn)
     match loop_res {
         .Ok(_) => err,
@@ -172,7 +172,7 @@ test "CLI pub publishes with headers and global server flag" {
                     fail e
                 }
             }
-            defer gnats.Sub.close(move sub)
+            defer gnats.Sub.release_local(move sub)
             defer gnats.Conn.close(move c)
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_with(["-s", url.clone(), "pub", "cli.pub", "hello", "--header", "X-Cli=1"])
@@ -285,7 +285,7 @@ test "CLI user/pass flags authenticate against nats-server" {
                     fail e
                 }
             }
-            defer gnats.Sub.close(move sub)
+            defer gnats.Sub.release_local(move sub)
             defer gnats.Conn.close(move c)
             std.sys.Stdio.Capture.clear_stdout()
             let rc = run_with(["-s", url.clone(), "--user", "alice", "--password", "s3cret", "pub", "cli.auth", "authed"])
@@ -347,7 +347,7 @@ priv fn cli_micro_server_task(url: str, ready: std.sync.Channel<u64>) -> u64 nee
             .Err(_) => break,
         }
     }
-    gnats.MicroServer.close(move srv)
+    gnats.MicroServer.close(move srv, mut c)
     gnats.Conn.close(move c)
     0u64
 }

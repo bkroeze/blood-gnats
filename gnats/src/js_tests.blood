@@ -262,7 +262,7 @@ test "JetStream pull, push, ordered consumers and ack lifecycle" {
             pm.ack(mut c)?
             ()
         }
-        push.close()
+        push.close(mut c)
         match move push_res {
             .Ok(_) => (),
             .Err(e) => fail e,
@@ -300,5 +300,53 @@ test "JetStream pull, push, ordered consumers and ack lifecycle" {
         }
 
         js_consumer_delete(mut c, "JSCONS", "pull1", 3000)?
+    }
+}
+
+test "subscription teardown returns Conn subscription count to baseline" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-subtear")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+        let baseline = Conn.subscription_count(c)
+        assert baseline == 0
+
+        let cfg = JsStreamConfig.new("SUBTEAR", ["sub.>"].to_vec()).memory()
+        let _ = js_stream_create(mut c, cfg, 3000)?
+        let pb: [u8] = b"hello"
+        let _ = js_publish(mut c, "sub.x", pb, Headers.new(), 3000)?
+
+        let pull_cfg = JsConsumerConfig.durable("pulltear").filter("sub.>")
+        let _ = js_consumer_create(mut c, "SUBTEAR", pull_cfg, 3000)?
+        let pulled = js_pull_fetch(mut c, "SUBTEAR", "pulltear", 1, 1000, 2000)?
+        assert pulled.len() == 1
+        assert Conn.subscription_count(c) == baseline
+
+        let oc = js_ordered_consumer(mut c, "SUBTEAR", "", 1, 2000)?
+        let om = oc.next(mut c, 2000)?
+        assert om.stream_seq == 1
+        assert Conn.subscription_count(c) == baseline
+        oc.close(mut c)
+
+        let kvcfg = KvConfig.new("SUBKV").history_count(1).max_bytes_count(1048576).storage_kind("memory")
+        let kb = kv_bucket_create(mut c, kvcfg, 3000)?
+        let _ = KvBucket.put(mut c, kb, "k", pb, 3000)?
+        let kw = KvBucket.watch_all(mut c, kb, 3000)?
+        KvWatcher.close(move kw, mut c)
+        assert Conn.subscription_count(c) == baseline
+
+        let ocfg = ObjConfig.new("SUBOBJ").max_bytes_count(1048576).storage_kind("memory")
+        let ob = obj_bucket_create(mut c, ocfg, 3000)?
+        let ow = obj_watch(mut c, ob, 3000)?
+        ObjWatcher.close(move ow, mut c)
+        assert Conn.subscription_count(c) == baseline
+
+        let _ = micro_discover(mut c, "PING", "", "", 100)?
+        assert Conn.subscription_count(c) == baseline
     }
 }

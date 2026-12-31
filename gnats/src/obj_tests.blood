@@ -109,7 +109,7 @@ test "Object Store bucket, chunked put/get, digest, list, delete, seal, watch" {
             assert saw_live
             ()
         }
-        ObjWatcher.close(move w)
+        ObjWatcher.close(move w, mut c)
         match watch_res {
             .Ok(_) => (),
             .Err(e) => fail e,

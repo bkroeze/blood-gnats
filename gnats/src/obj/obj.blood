@@ -527,7 +527,7 @@ pub fn ObjWatcher.next(
     obj_info_from_js(b, m)?
 }
 
-pub fn ObjWatcher.close(move w: ObjWatcher) {
+pub fn ObjWatcher.close(move w: ObjWatcher, mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let ObjWatcher { push } = move w
-    JsPushConsumer.close(move push)
+    JsPushConsumer.close(move push, mut c)
 }

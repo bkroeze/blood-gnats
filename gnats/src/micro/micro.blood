@@ -381,28 +381,28 @@ pub fn micro_serve(
     let p_root = Conn.subscribe_with(mut c, micro_target_subject("PING", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)?
 
     let r_p_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let p_name = match move r_p_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); fail e } }
+    let p_name = match move r_p_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); fail e } }
 
     let r_p_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let p_id = match move r_p_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); fail e } }
+    let p_id = match move r_p_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); fail e } }
 
     let r_i_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let i_root = match move r_i_root { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); fail e } }
+    let i_root = match move r_i_root { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); fail e } }
 
     let r_i_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let i_name = match move r_i_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); fail e } }
+    let i_name = match move r_i_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); fail e } }
 
     let r_i_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let i_id = match move r_i_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); fail e } }
+    let i_id = match move r_i_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); fail e } }
 
     let r_s_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let s_root = match move r_s_root { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); fail e } }
+    let s_root = match move r_s_root { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); fail e } }
 
     let r_s_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let s_name = match move r_s_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); Sub.close(move s_root); fail e } }
+    let s_name = match move r_s_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); Conn.unsubscribe_quiet(mut c, move s_root); fail e } }
 
     let r_s_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
-    let s_id = match move r_s_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); Sub.close(move s_root); Sub.close(move s_name); fail e } }
+    let s_id = match move r_s_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); Conn.unsubscribe_quiet(mut c, move s_root); Conn.unsubscribe_quiet(mut c, move s_name); fail e } }
 
     let _ = timeout_ms
     MicroServer { svc: svc.clone(), p_root, p_name, p_id, i_root, i_name, i_id, s_root, s_name, s_id }
@@ -542,17 +542,17 @@ pub fn MicroServer.serve_one(
     false
 }
 
-pub fn MicroServer.close(move srv: MicroServer) {
+pub fn MicroServer.close(move srv: MicroServer, mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let MicroServer { p_root, p_name, p_id, i_root, i_name, i_id, s_root, s_name, s_id, .. } = move srv
-    Sub.close(move p_root)
-    Sub.close(move p_name)
-    Sub.close(move p_id)
-    Sub.close(move i_root)
-    Sub.close(move i_name)
-    Sub.close(move i_id)
-    Sub.close(move s_root)
-    Sub.close(move s_name)
-    Sub.close(move s_id)
+    Conn.unsubscribe_quiet(mut c, move p_root)
+    Conn.unsubscribe_quiet(mut c, move p_name)
+    Conn.unsubscribe_quiet(mut c, move p_id)
+    Conn.unsubscribe_quiet(mut c, move i_root)
+    Conn.unsubscribe_quiet(mut c, move i_name)
+    Conn.unsubscribe_quiet(mut c, move i_id)
+    Conn.unsubscribe_quiet(mut c, move s_root)
+    Conn.unsubscribe_quiet(mut c, move s_name)
+    Conn.unsubscribe_quiet(mut c, move s_id)
 }
 
 /// Sends a PING/INFO/STATS request and collects all replies until `timeout_ms`.
@@ -600,7 +600,7 @@ pub fn micro_discover(
         }
         ()
     }
-    Sub.close(move sub)
+    Conn.unsubscribe_quiet(mut c, move sub)
     match r {
         .Ok(_) => out,
         .Err(e) => fail e,
@@ -649,7 +649,7 @@ priv fn micro_discover_first(
         }
         ()
     }
-    Sub.close(move sub)
+    Conn.unsubscribe_quiet(mut c, move sub)
     match r {
         .Ok(_) => out,
         .Err(e) => fail e,

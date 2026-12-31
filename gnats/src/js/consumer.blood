@@ -328,9 +328,12 @@ priv fn js_pull_collect(
         }
         ()
     }
-    Sub.close(move sub)
+    let unsub_res: Result<(), Error> = try { Conn.unsubscribe(mut c, move sub)? }
     match r {
-        .Ok(_) => out,
+        .Ok(_) => match move unsub_res {
+            .Ok(_) => out,
+            .Err(e) => fail e,
+        },
         .Err(e) => fail e,
     }
 }
@@ -382,6 +385,7 @@ pub fn js_pull_next(
 
 pub linear struct JsPushConsumer {
     priv sub: Sub,
+    priv timeout_ms: u64,
     pub stream: str,
     pub consumer: str,
     pub deliver_subject: str,
@@ -401,7 +405,7 @@ pub fn js_push_subscribe(
     let deliver_subject = info.config.deliver_subject.clone()
     let sub_res = try { Conn.subscribe_with(mut c, deliver_subject, queue, 0, 0)? }
     match move sub_res {
-        .Ok(sub) => JsPushConsumer { sub, stream: stream.clone(), consumer: info.name.clone(), deliver_subject },
+        .Ok(sub) => JsPushConsumer { sub, timeout_ms, stream: stream.clone(), consumer: info.name.clone(), deliver_subject },
         .Err(e) => fail e,
     }
 }
@@ -441,9 +445,14 @@ pub fn JsPushConsumer.next(
     fail Error.Js("push consumer closed")
 }
 
-pub fn JsPushConsumer.close(move p: JsPushConsumer) {
-    let JsPushConsumer { sub, .. } = move p
-    Sub.close(move sub)
+pub fn JsPushConsumer.close(move p: JsPushConsumer, mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let JsPushConsumer { sub, stream, consumer, timeout_ms, .. } = move p
+    Conn.unsubscribe_quiet(mut c, move sub)
+    let del: Result<(), Error> = try { js_consumer_delete(mut c, stream, consumer, timeout_ms)? }
+    match move del {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 /// Ordered pull consumer that detects sequence gaps and recreates its ephemeral consumer.

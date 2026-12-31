@@ -513,7 +513,7 @@ priv fn do_sub(a: SubArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
         }
         ()
     }
-    gnats.Sub.close(move sub)
+    gnats.Conn.unsubscribe_quiet(mut conn, move sub)
     gnats.Conn.close(move conn)
     match r {
         .Ok(_) => (),
@@ -600,7 +600,7 @@ priv fn do_reply(a: ReplyArgs, root: Common) needs { crypto.Crypto, tls.Tls, std
         }
         ()
     }
-    gnats.Sub.close(move sub)
+    gnats.Conn.unsubscribe_quiet(mut conn, move sub)
     gnats.Conn.close(move conn)
     match r {
         .Ok(_) => (),
@@ -965,7 +965,7 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
                 .Ok(v) => v,
                 .Err(e) => fail CliError.Nats(e),
             }
-            defer gnats.KvWatcher.close(move w)
+            defer gnats.KvWatcher.close(move w, mut conn)
             let got: u64 = 0
             while count == 0 || got < count {
                 let next_res: Result<gnats.KvEntry, gnats.Error> = try { gnats.KvWatcher.next(mut w, mut conn, tmo)? }
@@ -1064,7 +1064,7 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
                 .Ok(v) => v,
                 .Err(e) => fail CliError.Nats(e),
             }
-            defer gnats.ObjWatcher.close(move w)
+            defer gnats.ObjWatcher.close(move w, mut conn)
             let got: u64 = 0
             while count == 0 || got < count {
                 let next_res: Result<gnats.ObjInfo, gnats.Error> = try { gnats.ObjWatcher.next(mut w, mut conn, b, tmo)? }

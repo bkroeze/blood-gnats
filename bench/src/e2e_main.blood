@@ -220,7 +220,7 @@ priv fn e2e_echo(url: str, subject: str, max_msgs: u64, ready: std.sync.Channel<
         }
         ()
     }
-    gnats.Sub.close(move sub)
+    gnats.Sub.release_local(move sub)
     gnats.Conn.close(move conn)
     match res {
         .Ok(_) => 0u64,
@@ -350,7 +350,7 @@ priv fn e2e_do_pubsub(url: str, subject: str, size: u64, count: u64, subs_n: u64
             e2e_emit("lang=blood mode=pubsub subs=${subs_n} size=${size} count=${count} elapsed_ns=${elapsed} msgs_per_sec=${mps} bytes_per_sec=${bps}")?
             ()
         }
-        gnats.Sub.close(move s1)
+        gnats.Sub.release_local(move s1)
         gnats.Conn.close(move pub_conn)
         gnats.Conn.close(move sub_conn)
         match res {
@@ -361,11 +361,11 @@ priv fn e2e_do_pubsub(url: str, subject: str, size: u64, count: u64, subs_n: u64
         let r1 = try { gnats.Conn.subscribe(mut sub_conn, subject)? }
         let s1 = match move r1 { .Ok(s) => s, .Err(e) => { gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
         let r2 = try { gnats.Conn.subscribe(mut sub_conn, subject)? }
-        let s2 = match move r2 { .Ok(s) => s, .Err(e) => { gnats.Sub.close(move s1); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
+        let s2 = match move r2 { .Ok(s) => s, .Err(e) => { gnats.Sub.release_local(move s1); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
         let r3 = try { gnats.Conn.subscribe(mut sub_conn, subject)? }
-        let s3 = match move r3 { .Ok(s) => s, .Err(e) => { gnats.Sub.close(move s1); gnats.Sub.close(move s2); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
+        let s3 = match move r3 { .Ok(s) => s, .Err(e) => { gnats.Sub.release_local(move s1); gnats.Sub.release_local(move s2); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
         let r4 = try { gnats.Conn.subscribe(mut sub_conn, subject)? }
-        let s4 = match move r4 { .Ok(s) => s, .Err(e) => { gnats.Sub.close(move s1); gnats.Sub.close(move s2); gnats.Sub.close(move s3); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
+        let s4 = match move r4 { .Ok(s) => s, .Err(e) => { gnats.Sub.release_local(move s1); gnats.Sub.release_local(move s2); gnats.Sub.release_local(move s3); gnats.Conn.close(move pub_conn); gnats.Conn.close(move sub_conn); fail e } }
         let res: Result<(), gnats.Error> = try {
             match try { gnats.Conn.flush(mut sub_conn)? } {
                 .Ok(_) => (),
@@ -401,10 +401,10 @@ priv fn e2e_do_pubsub(url: str, subject: str, size: u64, count: u64, subs_n: u64
             e2e_emit("lang=blood mode=pubsub subs=4 size=${size} count=${count} elapsed_ns=${elapsed} msgs_per_sec=${mps} bytes_per_sec=${bps}")?
             ()
         }
-        gnats.Sub.close(move s1)
-        gnats.Sub.close(move s2)
-        gnats.Sub.close(move s3)
-        gnats.Sub.close(move s4)
+        gnats.Sub.release_local(move s1)
+        gnats.Sub.release_local(move s2)
+        gnats.Sub.release_local(move s3)
+        gnats.Sub.release_local(move s4)
         gnats.Conn.close(move pub_conn)
         gnats.Conn.close(move sub_conn)
         match res {

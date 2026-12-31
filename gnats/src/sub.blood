@@ -123,8 +123,9 @@ pub fn Sub.for_each(
     }
 }
 
-/// Releases the receiver channel without telling the server to unsubscribe.
-pub fn Sub.close(move s: Sub) {
+/// Releases local receiver state without telling the server to unsubscribe.
+/// Callers outside this file should normally use `Conn.unsubscribe`.
+pub fn Sub.release_local(move s: Sub) {
     let Sub { channel, .. } = move s
     std.sync.Channel.close(channel)
     std.sync.Channel.release(move channel)
@@ -214,10 +215,24 @@ pub fn Conn.unsubscribe(mut c: Conn, move s: Sub) needs { crypto.Crypto, tls.Tls
         .Err(e) => .Some(e),
     }
     conn_remove_sub_by_sid(mut c, sid)
-    Sub.close(move s)
+    Sub.release_local(move s)
     match move failed {
         .Some(e) => fail e,
         .None => (),
+    }
+}
+
+/// Number of local subscriptions currently tracked by the connection.
+pub fn Conn.subscription_count(c: Conn) -> u64 {
+    c.subs.len()
+}
+
+/// Unsubscribes and removes local subscription state, ignoring transport errors.
+pub fn Conn.unsubscribe_quiet(mut c: Conn, move s: Sub) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } {
+    let res: Result<(), Error> = try { Conn.unsubscribe(mut c, move s)? }
+    match move res {
+        .Ok(_) => (),
+        .Err(_) => (),
     }
 }
 

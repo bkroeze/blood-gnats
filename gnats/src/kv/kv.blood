@@ -609,7 +609,7 @@ pub fn KvWatcher.next(
     kv_entry_from_js(b, m)?
 }
 
-pub fn KvWatcher.close(move w: KvWatcher) {
+pub fn KvWatcher.close(move w: KvWatcher, mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let KvWatcher { push, .. } = move w
-    JsPushConsumer.close(move push)
+    JsPushConsumer.close(move push, mut c)
 }

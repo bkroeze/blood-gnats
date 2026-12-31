@@ -107,7 +107,7 @@ test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
             assert saw_gamma
             ()
         }
-        KvWatcher.close(move w)
+        KvWatcher.close(move w, mut c)
         match watch_res {
             .Ok(_) => (),
             .Err(e) => fail e,
