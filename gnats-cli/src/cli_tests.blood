@@ -431,6 +431,122 @@ test "CLI stream, consumer, kv, and obj commands against JetStream" {
     }
 }
 
+priv fn cli_empty_common() -> Common {
+    Common {
+        server: .None,
+        creds: .None,
+        nkey: .None,
+        user: .None,
+        password: .None,
+        token: .None,
+        tlscert: .None,
+        tlskey: .None,
+        tlsca: .None,
+        timeout: .None,
+        name: .None,
+    }
+}
+
+test "CLI parse_headers and split_subjects validate inputs" {
+    let h = parse_headers(["A=1", "B= two "])?
+    assert h.get("a") is .Some("1")
+    assert h.get("b") is .Some("two")
+    let noeq = try { parse_headers(["bad"])? }
+    match noeq {
+        .Err(CliError.Message(m)) => assert m.contains("key=value"),
+        _ => assert false,
+    }
+    let emptyk = try { parse_headers(["=v"])? }
+    match emptyk {
+        .Err(CliError.Message(m)) => assert m.contains("must not be empty"),
+        _ => assert false,
+    }
+    let subs = split_subjects("a.>, b.* , , c")
+    assert subs.len() == 3
+    assert subs[0] == "a.>"
+    assert subs[1] == "b.*"
+    assert subs[2] == "c"
+}
+
+test "CLI rejects conflicting auth flags and invalid numeric limits before connecting" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "--password", "p", "pub", "s", "x"]) == 1
+            assert cap_err().contains("--password requires --user")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "--token", "t", "--user", "u", "pub", "s", "x"]) == 1
+            assert cap_err().contains("mutually exclusive")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "--creds", "/x", "--user", "u", "pub", "s", "x"]) == 1
+            assert cap_err().contains("cannot be combined")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "stream", "bogus"]) == 1
+            assert cap_err().contains("unknown stream action")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "stream", "create", "S", "--max-msgs", "18446744073709551615"]) == 1
+            assert cap_err().contains("exceeds maximum")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "consumer", "next", "--stream", "S", "--consumer", "C", "--batch", "18446744073709551615"]) == 1
+            assert cap_err().contains("--batch exceeds maximum")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "obj", "put", "B", "O", "x", "--chunk-size", "18446744073709551615"]) == 1
+            assert cap_err().contains("--chunk-size exceeds maximum")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "bench", "s", "--size", "18446744073709551615"]) == 1
+            assert cap_err().contains("--size exceeds maximum")
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_with(["-s", "nats://127.0.0.1:1", "kv", "bogus", "B"]) == 1
+            assert cap_err().contains("unknown kv action")
+        }
+    }
+}
+
+test "CLI resolve_server honors NATS_URL from Env.Test and explicit server" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NATS_URL", "nats://env-host:4222")
+        let c = cli_empty_common()
+        assert resolve_server(c) == "nats://env-host:4222"
+        std.sys.Env.Test.unset("NATS_URL")
+        assert resolve_server(c) == DEFAULT_SERVER
+        let c2 = Common { server: .Some("nats://explicit:4222"), ..c }
+        assert resolve_server(c2) == "nats://explicit:4222"
+    }
+}
+
+test "CLI timeout conversion saturates and options apply timeout plus no reconnect" {
+    assert timeout_ns(std.u64.MAX) == std.u64.MAX
+    assert timeout_ns(5000) == 5_000_000_000u64
+    let c = cli_empty_common()
+    let o = build_options(c)?
+    assert !o.reconnect
+    assert o.connect_timeout_ms == 5000
+    assert o.flush_timeout_ms == 5000
+    let c0 = Common { timeout: .Some(0), ..cli_empty_common() }
+    let o0 = build_options(c0)?
+    assert o0.connect_timeout_ms == 0
+    assert o0.flush_timeout_ms == 0
+}
+
+test "CLI reply ignores messages without a reply subject" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server([])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+            let pub_status: u64 = scope {
+                let t = fork { cli_delayed_publish(url.clone(), "cli.noreply", "plain") }
+                std.sys.Stdio.Capture.clear_stdout()
+                let reply_rc = run_with(["-s", url.clone(), "reply", "cli.noreply", "--count", "1", "--timeout", "2000"])
+                let joined: u64 = std.tasks.Task.join(move t).ok() ?? 9u64
+                if reply_rc == 0 && joined == 0 { 0u64 } else { 10u64 + reply_rc.to_u64() + joined }
+            }
+            assert pub_status == 0
+            assert cap_out().contains("plain")
+        }
+    }
+}
+
 test "CLI micro ping discovers a live service" {
     provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {

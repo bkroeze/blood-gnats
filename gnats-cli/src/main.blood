@@ -2,6 +2,9 @@ namespace gnats_cli
 
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_SERVER: str = "nats://127.0.0.1:4222"
+pub const MAX_I64: u64 = 9223372036854775807u64
+pub const BATCH_MAX: u64 = 1024u64
+pub const CHUNK_BYTES_MAX: u64 = 16u64 * 1024u64 * 1024u64
 
 /// Options shared by every gnats command (accepted before or after the subcommand).
 @derive(cli.Command)
@@ -24,7 +27,7 @@ pub struct Common {
     tlskey: Option<str>,
     @cli.Command(help: "TLS CA certificate bundle file")
     tlsca: Option<str>,
-    @cli.Command(help: "Connection/operation timeout in milliseconds (default 5000)")
+    @cli.Command(help: "Connection/operation timeout in milliseconds (0 = no timeout; default 5000)")
     timeout: Option<u64>,
     @cli.Command(help: "Client connection name (default gnats-cli)")
     name: Option<str>,
@@ -169,7 +172,7 @@ pub struct ConsumerArgs {
     deliver_to: Option<str>,
     @cli.Command(help: "Ack policy: explicit, none, all", default: "explicit")
     ack_policy: str,
-    @cli.Command(help: "Deliver policy: all, last, new, by_start_sequence, by_start_time, last_per_subject", default: "all")
+    @cli.Command(help: "Deliver policy: all, last, new, by_start_sequence, last_per_subject", default: "all")
     deliver_policy: str,
     @cli.Command(help: "Start sequence for by_start_sequence")
     start_seq: Option<u64>,
@@ -196,7 +199,7 @@ pub struct KvArgs {
     description: Option<str>,
     @cli.Command(help: "Storage backend for create-bucket", default: "file")
     storage: str,
-    @cli.Command(help: "Number of watch updates to print", default: "1")
+    @cli.Command(help: "Number of watch updates to print (0 = until timeout)", default: "1")
     count: u64,
 }
 
@@ -217,7 +220,7 @@ pub struct ObjArgs {
     description: Option<str>,
     @cli.Command(help: "Storage backend for create-bucket", default: "file")
     storage: str,
-    @cli.Command(help: "Number of watch updates to print", default: "1")
+    @cli.Command(help: "Number of watch updates to print (0 = until timeout)", default: "1")
     count: u64,
 }
 
@@ -310,15 +313,20 @@ priv fn build_options(c: Common) -> gnats.Options fails { CliError } {
     if c.token is .Some(_) && c.user is .Some(_) {
         fail CliError.Message("--token and --user are mutually exclusive")
     }
+    if c.password is .Some(_) && c.user is .None {
+        fail CliError.Message("--password requires --user")
+    }
+    if (c.creds is .Some(_) || c.nkey is .Some(_)) && (c.user is .Some(_) || c.password is .Some(_) || c.token is .Some(_)) {
+        fail CliError.Message("--creds/--nkey cannot be combined with --user/--password/--token")
+    }
     let timeout = timeout_ms(c)
     let conn_name = if c.name is .Some(n) { n.clone() } else { "gnats-cli" }
-    let o = gnats.Options.default().with_name(conn_name)
-    if timeout > 0 {
-        o = o
-            .with_connect_timeout_ms(timeout)
-            .with_write_timeout_ms(timeout)
-            .with_flush_timeout_ms(timeout)
-    }
+    let o = gnats.Options.default()
+        .with_name(conn_name)
+        .with_reconnect(false)
+        .with_connect_timeout_ms(timeout)
+        .with_write_timeout_ms(timeout)
+        .with_flush_timeout_ms(timeout)
     if c.creds is .Some(path) {
         o = o.with_creds_file(path)
     }
@@ -388,6 +396,45 @@ priv fn timeout_ms(c: Common) -> u64 {
     }
 }
 
+priv fn timeout_ns(tmo_ms: u64) -> u64 {
+    std.u64.saturating_mul(tmo_ms, 1_000_000u64)
+}
+
+priv fn limit_i64(flag: str, v: u64) -> i64 fails { CliError } {
+    if v == 0 {
+        return -1i64
+    }
+    if v > MAX_I64 {
+        fail CliError.Message("${flag} exceeds maximum ${MAX_I64}")
+    }
+    v.to_i64()
+}
+
+priv fn cli_percentile(sorted: Vec<u64>, p: u64) -> u64 {
+    if sorted.len() == 0 {
+        return 0
+    }
+    let rank = (sorted.len() * p + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+priv fn valid_stream_action(a: str) -> bool {
+    a == "create" || a == "info" || a == "list" || a == "names" || a == "delete" || a == "purge"
+}
+
+priv fn valid_consumer_action(a: str) -> bool {
+    a == "create" || a == "info" || a == "delete" || a == "next"
+}
+
+priv fn valid_kv_action(a: str) -> bool {
+    a == "create-bucket" || a == "delete-bucket" || a == "buckets" || a == "status" || a == "get" || a == "put" || a == "add" || a == "update" || a == "delete" || a == "purge" || a == "history" || a == "keys" || a == "watch"
+}
+
+priv fn valid_obj_action(a: str) -> bool {
+    a == "create-bucket" || a == "delete-bucket" || a == "buckets" || a == "status" || a == "put" || a == "get" || a == "info" || a == "delete" || a == "list" || a == "list-all" || a == "seal" || a == "watch"
+}
+
 priv fn do_pub(a: PubArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
     let common = merge_common(root, a.common)
     if a.count == 0 {
@@ -447,11 +494,11 @@ priv fn do_sub(a: SubArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
             let wait_res = if tmo == 0 {
                 try { gnats.Sub.next(mut sub, mut conn)? }
             } else {
-                try { gnats.Sub.next_timeout(mut sub, mut conn, tmo * 1_000_000)? }
+                try { gnats.Sub.next_timeout(mut sub, mut conn, timeout_ns(tmo))? }
             }
             match move wait_res {
                 .Ok(msg) => {
-                    emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                    emit_bytes(msg.payload.view_of())?
                     emit("\n")?
                     got = got + 1
                 }
@@ -483,7 +530,7 @@ priv fn do_req(a: ReqArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
     let r: Result<(), CliError> = try {
         match move req_res {
             .Ok(msg) => {
-                emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                emit_bytes(msg.payload.view_of())?
                 emit("\n")?
                 ()
             }
@@ -517,22 +564,28 @@ priv fn do_reply(a: ReplyArgs, root: Common) needs { crypto.Crypto, tls.Tls, std
             let wait_res = if tmo == 0 {
                 try { gnats.Sub.next(mut sub, mut conn)? }
             } else {
-                try { gnats.Sub.next_timeout(mut sub, mut conn, tmo * 1_000_000)? }
+                try { gnats.Sub.next_timeout(mut sub, mut conn, timeout_ns(tmo))? }
             }
             match move wait_res {
                 .Ok(msg) => {
-                    emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                    emit_bytes(msg.payload.view_of())?
                     emit("\n")?
-                    let response = if a.response is .Some(text) { text.clone() } else { std.text.from_utf8_lossy(msg.payload.view_of()) }
-                    let rb: [u8] = response
-                    let om = gnats.OutgoingMsg { subject: msg.reply.clone(), reply: "", headers: gnats.Headers.new(), payload: rb.to_vec() }
-                    match try { gnats.Conn.publish_msg(mut conn, move om)? } {
-                        .Ok(_) => (),
-                        .Err(e) => fail CliError.Nats(e),
-                    }
-                    match try { gnats.Conn.flush(mut conn)? } {
-                        .Ok(_) => (),
-                        .Err(e) => fail CliError.Nats(e),
+                    if msg.reply.len() > 0 {
+                        let response: Vec<u8> = if a.response is .Some(text) {
+                            let rb: [u8] = text
+                            rb.to_vec()
+                        } else {
+                            msg.payload.clone()
+                        }
+                        let om = gnats.OutgoingMsg { subject: msg.reply.clone(), reply: "", headers: gnats.Headers.new(), payload: response }
+                        match try { gnats.Conn.publish_msg(mut conn, move om)? } {
+                            .Ok(_) => (),
+                            .Err(e) => fail CliError.Nats(e),
+                        }
+                        match try { gnats.Conn.flush_pending(mut conn)? } {
+                            .Ok(_) => (),
+                            .Err(e) => fail CliError.Nats(e),
+                        }
                     }
                     got = got + 1
                 }
@@ -581,12 +634,12 @@ priv fn do_rtt(a: RttArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
         samples.sort()
         let sum: u64 = 0
         for v in samples {
-            sum = sum + v
+            sum = std.u64.saturating_add(sum, v)
         }
         let n = samples.len()
-        let p50 = samples[(n - 1) * 50 / 100] / 1000
-        let p95 = samples[(n - 1) * 95 / 100] / 1000
-        let p99 = samples[(n - 1) * 99 / 100] / 1000
+        let p50 = cli_percentile(samples, 50) / 1000
+        let p95 = cli_percentile(samples, 95) / 1000
+        let p99 = cli_percentile(samples, 99) / 1000
         let min_us = samples[0] / 1000
         let avg_us = sum / n / 1000
         emit("rtt count=${n} min_us=${min_us} avg_us=${avg_us} p50_us=${p50} p95_us=${p95} p99_us=${p99}\n")?
@@ -618,9 +671,16 @@ priv fn do_bench(a: BenchArgs, root: Common) needs { crypto.Crypto, tls.Tls, std
     if mode != "pub" && mode != "req" {
         fail CliError.Message("--mode must be pub or req")
     }
-    let payload = make_payload(a.size)
+    if a.size > gnats.MAX_PAYLOAD_BYTES_MAX {
+        fail CliError.Message("--size exceeds maximum payload ${gnats.MAX_PAYLOAD_BYTES_MAX}")
+    }
     let conn = client(common)?
     let tmo = timeout_ms(common)
+    if a.size > gnats.Conn.max_payload(conn) {
+        gnats.Conn.close(move conn)
+        fail CliError.Message("--size exceeds server max_payload")
+    }
+    let payload = make_payload(a.size)
     let r: Result<(), CliError> = try {
         if mode == "pub" {
             let start = std.sys.Clock.now()
@@ -707,17 +767,28 @@ priv fn split_subjects(raw: str) -> Vec<str> {
 
 priv fn emit_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { CliError } {
     match try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } {
-        .Ok(_) => (),
+        .Ok(wrote) => if !wrote { fail CliError.Message("stdout closed (broken pipe)") },
         .Err(e) => fail CliError.Message("failed to write stdout: ${std.text.show(e)}"),
     }
 }
 
 priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let action = a.action.trim()
+    if !valid_stream_action(action) {
+        fail CliError.Message("unknown stream action: ${a.action}")
+    }
+    let max_msgs_limit: Option<i64> = match a.max_msgs {
+        .Some(v) => .Some(limit_i64("--max-msgs", v)?),
+        .None => .None,
+    }
+    let max_bytes_limit: Option<i64> = match a.max_bytes {
+        .Some(v) => .Some(limit_i64("--max-bytes", v)?),
+        .None => .None,
+    }
     let common = merge_common(root, a.common)
     let conn = client(common)?
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
-    let action = a.action.trim()
     if action == "create" {
         let name = need_str(a.stream_name, "stream name")?
         let subjects = if a.subjects is .Some(raw) {
@@ -726,8 +797,8 @@ priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, s
             ["${name}.>"].to_vec()
         }
         let cfg0 = gnats.JsStreamConfig.new(name, subjects).description_text(a.description ?? "").storage_kind(a.storage)
-        let cfg1 = if a.max_msgs is .Some(v) { cfg0.max_msgs(if v == 0 { -1 } else { v.to_i64() }) } else { cfg0 }
-        let cfg = if a.max_bytes is .Some(v) { cfg1.max_bytes(if v == 0 { -1 } else { v.to_i64() }) } else { cfg1 }
+        let cfg1 = if max_msgs_limit is .Some(v) { cfg0.max_msgs(v) } else { cfg0 }
+        let cfg = if max_bytes_limit is .Some(v) { cfg1.max_bytes(v) } else { cfg1 }
         let info = nats_unwrap(try { gnats.js_stream_create(mut conn, cfg, tmo)? })?
         emit("${std.json.encode(info)}\n")?
     } else if action == "info" {
@@ -758,11 +829,18 @@ priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, s
 }
 
 priv fn do_consumer(a: ConsumerArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let action = a.action.trim()
+    if !valid_consumer_action(action) {
+        fail CliError.Message("unknown consumer action: ${a.action}")
+    }
+    let batch = if a.batch == 0 { 1 } else { a.batch }
+    if action == "next" && batch > BATCH_MAX {
+        fail CliError.Message("--batch exceeds maximum ${BATCH_MAX}")
+    }
     let common = merge_common(root, a.common)
     let conn = client(common)?
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
-    let action = a.action.trim()
     if action == "create" {
         let stream = need_str(a.stream, "stream name")?
         let consumer = need_str(a.consumer, "consumer name")?
@@ -785,7 +863,6 @@ priv fn do_consumer(a: ConsumerArgs, root: Common) needs { crypto.Crypto, tls.Tl
     } else if action == "next" {
         let stream = need_str(a.stream, "stream name")?
         let consumer = need_str(a.consumer, "consumer name")?
-        let batch = if a.batch == 0 { 1 } else { a.batch }
         let msgs = nats_unwrap(try { gnats.js_pull_fetch(mut conn, stream, consumer, batch, tmo, tmo)? })?
         let n = msgs.len()
         for m in msgs {
@@ -804,11 +881,14 @@ priv fn kv_entry_line(e: gnats.KvEntry) -> str {
 }
 
 priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let action = a.action.trim()
+    if !valid_kv_action(action) {
+        fail CliError.Message("unknown kv action: ${a.action}")
+    }
     let common = merge_common(root, a.common)
     let conn = client(common)?
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
-    let action = a.action.trim()
     if action == "create-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
         let cfg0 = gnats.KvConfig.new(bucket).history_count(a.history).storage_kind(a.storage)
@@ -879,7 +959,7 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
             }
         } else if action == "watch" {
             let pattern = if a.key is .Some(p) { p.clone() } else { ">" }
-            let count = if a.count == 0 { 1 } else { a.count }
+            let count = a.count
             let wres: Result<gnats.KvWatcher, gnats.Error> = try { gnats.KvBucket.watch(mut conn, b, pattern, tmo)? }
             let w = match move wres {
                 .Ok(v) => v,
@@ -887,10 +967,21 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
             }
             defer gnats.KvWatcher.close(move w)
             let got: u64 = 0
-            while got < count {
-                let e = nats_unwrap(try { gnats.KvWatcher.next(mut w, mut conn, tmo)? })?
-                emit("${kv_entry_line(e)}\n")?
-                got = got + 1
+            while count == 0 || got < count {
+                let next_res: Result<gnats.KvEntry, gnats.Error> = try { gnats.KvWatcher.next(mut w, mut conn, tmo)? }
+                match move next_res {
+                    .Ok(e) => {
+                        emit("${kv_entry_line(e)}\n")?
+                        got = got + 1
+                    }
+                    .Err(gnats.Error.Timeout(_)) => {
+                        if count == 0 {
+                            break
+                        }
+                        fail CliError.Message("timed out waiting for watch updates")
+                    }
+                    .Err(e) => fail CliError.Nats(e),
+                }
             }
         } else {
             fail CliError.Message("unknown kv action: ${a.action}")
@@ -899,11 +990,18 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
 }
 
 priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let action = a.action.trim()
+    if !valid_obj_action(action) {
+        fail CliError.Message("unknown obj action: ${a.action}")
+    }
+    let chunk_size_val = a.chunk_size ?? 0
+    if action == "put" && chunk_size_val > CHUNK_BYTES_MAX {
+        fail CliError.Message("--chunk-size exceeds maximum ${CHUNK_BYTES_MAX}")
+    }
     let common = merge_common(root, a.common)
     let conn = client(common)?
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
-    let action = a.action.trim()
     if action == "create-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
         let cfg0 = gnats.ObjConfig.new(bucket).storage_kind(a.storage)
@@ -930,7 +1028,7 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
         if action == "put" {
             let name = need_str(a.object_name, "object name")?
             let data = payload_bytes(a.value)?
-            let chunk_size = a.chunk_size ?? 0
+            let chunk_size = chunk_size_val
             let desc = a.description ?? ""
             let info = nats_unwrap(try { gnats.obj_put_bytes(mut conn, b, name, desc, data.view_of(), chunk_size, tmo)? })?
             emit("${std.json.encode(info)}\n")?
@@ -960,7 +1058,7 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
             let _ = nats_unwrap(try { gnats.obj_seal(mut conn, b, tmo)? })?
             emit("sealed object bucket ${bucket_name}\n")?
         } else if action == "watch" {
-            let count = if a.count == 0 { 1 } else { a.count }
+            let count = a.count
             let wres: Result<gnats.ObjWatcher, gnats.Error> = try { gnats.obj_watch(mut conn, b, tmo)? }
             let w = match move wres {
                 .Ok(v) => v,
@@ -968,10 +1066,21 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
             }
             defer gnats.ObjWatcher.close(move w)
             let got: u64 = 0
-            while got < count {
-                let info = nats_unwrap(try { gnats.ObjWatcher.next(mut w, mut conn, b, tmo)? })?
-                emit("${std.json.encode(info)}\n")?
-                got = got + 1
+            while count == 0 || got < count {
+                let next_res: Result<gnats.ObjInfo, gnats.Error> = try { gnats.ObjWatcher.next(mut w, mut conn, b, tmo)? }
+                match move next_res {
+                    .Ok(info) => {
+                        emit("${std.json.encode(info)}\n")?
+                        got = got + 1
+                    }
+                    .Err(gnats.Error.Timeout(_)) => {
+                        if count == 0 {
+                            break
+                        }
+                        fail CliError.Message("timed out waiting for watch updates")
+                    }
+                    .Err(e) => fail CliError.Nats(e),
+                }
             }
         } else {
             fail CliError.Message("unknown obj action: ${a.action}")
@@ -980,12 +1089,12 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
 }
 
 priv fn do_micro(a: MicroArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let action = a.action.trim()
+    let verb = if action == "ping" { "PING" } else if action == "info" { "INFO" } else if action == "stats" { "STATS" } else { fail CliError.Message("unknown micro action: ${a.action}") }
     let common = merge_common(root, a.common)
     let conn = client(common)?
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
-    let action = a.action.trim()
-    let verb = if action == "ping" { "PING" } else if action == "info" { "INFO" } else if action == "stats" { "STATS" } else { fail CliError.Message("unknown micro action: ${a.action}") }
     let service = a.service ?? ""
     let id = a.id ?? ""
     let wait = if a.collect_ms == 0 { tmo } else { a.collect_ms }
