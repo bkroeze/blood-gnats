@@ -1,0 +1,274 @@
+/// JetStream JSON API models, response decoding, and API request helper.
+namespace gnats
+
+pub const JS_API_PREFIX: str = "$$JS.API."
+
+@derive(std.Json, Eq, Show)
+pub struct JsApiError {
+    pub code: i64 = 0,
+    pub err_code: i64 = 0,
+    pub description: str = "",
+}
+
+pub fn JsApiError.message(e: JsApiError) -> str {
+    if e.description.len() > 0 {
+        "JetStream error ${e.code}/${e.err_code}: ${e.description}"
+    } else {
+        "JetStream error ${e.code}/${e.err_code}"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsAccountInfo {
+    pub memory: u64 = 0,
+    pub storage: u64 = 0,
+    pub streams: u64 = 0,
+    pub consumers: u64 = 0,
+    pub domain: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+struct JsAccountInfoResponse {
+    pub memory: u64 = 0,
+    pub storage: u64 = 0,
+    pub streams: u64 = 0,
+    pub consumers: u64 = 0,
+    pub domain: str = "",
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsStreamConfig {
+    pub name: str,
+    pub description: str = "",
+    pub subjects: Vec<str> = [],
+    pub retention: str = "limits",
+    pub max_consumers: i64 = -1,
+    pub max_msgs: i64 = -1,
+    pub max_bytes: i64 = -1,
+    pub discard: str = "old",
+    pub max_age: i64 = 0,
+    pub max_msgs_per_subject: i64 = -1,
+    pub storage: str = "file",
+    pub num_replicas: u32 = 1,
+    pub duplicate_window: i64 = 0,
+    pub allow_direct: bool = false,
+}
+
+pub fn JsStreamConfig.new(name: str, subjects: Vec<str>) -> JsStreamConfig {
+    JsStreamConfig { name: name.clone(), subjects: subjects.clone(), ..JsStreamConfig.default_of() }
+}
+
+pub fn JsStreamConfig.default_of() -> JsStreamConfig {
+    JsStreamConfig {
+        name: "",
+        description: "",
+        subjects: [],
+        retention: "limits",
+        max_consumers: -1,
+        max_msgs: -1,
+        max_bytes: -1,
+        discard: "old",
+        max_age: 0,
+        max_msgs_per_subject: -1,
+        storage: "file",
+        num_replicas: 1,
+        duplicate_window: 0,
+        allow_direct: false,
+    }
+}
+
+pub fn JsStreamConfig.memory(move c: JsStreamConfig) -> JsStreamConfig {
+    JsStreamConfig { storage: "memory".clone(), ..c }
+}
+
+pub fn JsStreamConfig.max_msgs(move c: JsStreamConfig, n: i64) -> JsStreamConfig {
+    JsStreamConfig { max_msgs: n, ..c }
+}
+
+pub fn JsStreamConfig.max_bytes(move c: JsStreamConfig, n: i64) -> JsStreamConfig {
+    JsStreamConfig { max_bytes: n, ..c }
+}
+
+pub fn JsStreamConfig.max_age_ns(move c: JsStreamConfig, ns: i64) -> JsStreamConfig {
+    JsStreamConfig { max_age: ns, ..c }
+}
+
+pub fn JsStreamConfig.replicas(move c: JsStreamConfig, n: u32) -> JsStreamConfig {
+    JsStreamConfig { num_replicas: n, ..c }
+}
+
+pub fn JsStreamConfig.duplicate_window_ns(move c: JsStreamConfig, ns: i64) -> JsStreamConfig {
+    JsStreamConfig { duplicate_window: ns, ..c }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsStreamState {
+    pub messages: u64 = 0,
+    pub bytes: u64 = 0,
+    pub first_seq: u64 = 0,
+    pub last_seq: u64 = 0,
+    pub consumer_count: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsStreamInfo {
+    pub config: JsStreamConfig,
+    pub created: str = "",
+    pub state: JsStreamState,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamResponse {
+    pub config: JsStreamConfig,
+    pub created: str = "",
+    pub state: JsStreamState,
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamDeleteResponse {
+    pub success: bool = false,
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamPurgeRequest {
+    pub seq: u64 = 0,
+    pub filter: str = "",
+    pub keep: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamPurgeResponse {
+    pub success: bool = false,
+    pub purged: u64 = 0,
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamListResponse {
+    pub streams: Vec<JsStreamInfo> = [],
+    pub total: u64 = 0,
+    pub offset: u64 = 0,
+    pub limit: u64 = 0,
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStreamNamesResponse {
+    pub streams: Vec<str> = [],
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsMsgGetRequest {
+    pub seq: u64 = 0,
+    pub last_by_subj: str = "",
+    pub next_by_subj: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+struct JsStoredMsgJson {
+    pub subject: str = "",
+    pub seq: u64 = 0,
+    pub hdrs: str = "",
+    pub data: str = "",
+    pub time: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+struct JsMsgGetResponse {
+    pub message: Option<JsStoredMsgJson> = .None,
+    pub error: Option<JsApiError> = .None,
+}
+
+pub struct JsStoredMsg {
+    pub subject: str,
+    pub seq: u64,
+    pub time: str,
+    pub headers: Headers,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsMsgDeleteRequest {
+    pub seq: u64 = 0,
+    pub no_erase: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsPubAck {
+    pub stream: str,
+    pub seq: u64,
+    pub duplicate: bool,
+    pub domain: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsPubAckResponse {
+    pub stream: str = "",
+    pub seq: u64 = 0,
+    pub duplicate: bool = false,
+    pub domain: str = "",
+    pub error: Option<JsApiError> = .None,
+}
+
+pub fn build_js_api_subject(parts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(JS_API_PREFIX)
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            out.push_byte(46)
+        }
+        out.push_str(parts[i])
+        i = i + 1
+    }
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => JS_API_PREFIX.clone(),
+    }
+}
+
+/// Performs one `$JS.API.*` request and returns the JSON reply body.
+pub fn js_api_request(
+    mut c: Conn,
+    subject: str,
+    payload: str,
+    timeout_ms: u64,
+) -> str needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let bytes: [u8] = payload
+    let res = try { Conn.request_with_timeout(mut c, subject, bytes, timeout_ms)? }
+    match move res {
+        .Ok(m) => {
+            if m.status_code == STATUS_NO_RESPONDERS {
+                fail Error.Js("JetStream is not enabled or no responders")
+            }
+            std.text.from_utf8_lossy(m.payload.view_of())
+        }
+        .Err(Error.NoResponders) => fail Error.Js("JetStream is not enabled (no responders)"),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn js_account_info(
+    mut c: Conn,
+    timeout_ms: u64,
+) -> JsAccountInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let body = js_api_request(mut c, build_js_api_subject(["INFO"]), "", timeout_ms)?
+    let resp = match try { std.json.decode<JsAccountInfoResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream account info response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    JsAccountInfo {
+        memory: resp.memory,
+        storage: resp.storage,
+        streams: resp.streams,
+        consumers: resp.consumers,
+        domain: resp.domain,
+    }
+}

@@ -48,7 +48,7 @@ pub fn Conn.request_msg(
         match c.inbox.try_recv() {
             .Ok(m) => {
                 if m.subject == reply {
-                    if m.status_code == STATUS_NO_RESPONDERS {
+                    if m.status_code == STATUS_NO_RESPONDERS && m.payload.len() == 0 {
                         fail Error.NoResponders
                     }
                     return m

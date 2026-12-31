@@ -1,0 +1,559 @@
+/// JetStream consumers: CRUD, pull fetch, push subscription, and ordered pull consumption.
+namespace gnats
+
+@derive(std.Json, Eq, Show)
+pub struct JsConsumerConfig {
+    pub durable_name: str = "",
+    pub name: str = "",
+    pub description: str = "",
+    pub deliver_policy: str = "all",
+    pub opt_start_seq: u64 = 0,
+    pub ack_policy: str = "explicit",
+    pub ack_wait: i64 = 0,
+    pub max_deliver: i64 = 0,
+    pub filter_subject: str = "",
+    pub replay_policy: str = "instant",
+    pub max_ack_pending: i64 = 0,
+    pub deliver_subject: str = "",
+    pub deliver_group: str = "",
+    pub flow_control: bool = false,
+    pub idle_heartbeat: i64 = 0,
+    pub headers_only: bool = false,
+    pub max_batch: i64 = 0,
+    pub max_expires: i64 = 0,
+    pub max_bytes: i64 = 0,
+    pub num_replicas: u32 = 0,
+    pub mem_storage: bool = false,
+}
+
+pub fn JsConsumerConfig.default_of() -> JsConsumerConfig {
+    JsConsumerConfig {
+        durable_name: "",
+        name: "",
+        description: "",
+        deliver_policy: "all",
+        opt_start_seq: 0,
+        ack_policy: "explicit",
+        ack_wait: 0,
+        max_deliver: 0,
+        filter_subject: "",
+        replay_policy: "instant",
+        max_ack_pending: 0,
+        deliver_subject: "",
+        deliver_group: "",
+        flow_control: false,
+        idle_heartbeat: 0,
+        headers_only: false,
+        max_batch: 0,
+        max_expires: 0,
+        max_bytes: 0,
+        num_replicas: 0,
+        mem_storage: false,
+    }
+}
+
+pub fn JsConsumerConfig.durable(name: str) -> JsConsumerConfig {
+    JsConsumerConfig { durable_name: name.clone(), name: name.clone(), ..JsConsumerConfig.default_of() }
+}
+
+pub fn JsConsumerConfig.ephemeral(name: str) -> JsConsumerConfig {
+    JsConsumerConfig { name: name.clone(), ..JsConsumerConfig.default_of() }
+}
+
+pub fn JsConsumerConfig.filter(move c: JsConsumerConfig, subject: str) -> JsConsumerConfig {
+    JsConsumerConfig { filter_subject: subject.clone(), ..c }
+}
+
+pub fn JsConsumerConfig.deliver_to(move c: JsConsumerConfig, subject: str) -> JsConsumerConfig {
+    JsConsumerConfig { deliver_subject: subject.clone(), ..c }
+}
+
+pub fn JsConsumerConfig.deliver_group_named(move c: JsConsumerConfig, group: str) -> JsConsumerConfig {
+    JsConsumerConfig { deliver_group: group.clone(), ..c }
+}
+
+pub fn JsConsumerConfig.deliver_policy_kind(move c: JsConsumerConfig, policy: str) -> JsConsumerConfig {
+    JsConsumerConfig { deliver_policy: policy.clone(), ..c }
+}
+
+pub fn JsConsumerConfig.start_seq(move c: JsConsumerConfig, seq: u64) -> JsConsumerConfig {
+    JsConsumerConfig { opt_start_seq: seq, ..c }
+}
+
+pub fn JsConsumerConfig.ack_policy_kind(move c: JsConsumerConfig, policy: str) -> JsConsumerConfig {
+    JsConsumerConfig { ack_policy: policy.clone(), ..c }
+}
+
+pub fn JsConsumerConfig.ack_wait_ns(move c: JsConsumerConfig, ns: i64) -> JsConsumerConfig {
+    JsConsumerConfig { ack_wait: ns, ..c }
+}
+
+pub fn JsConsumerConfig.max_deliver_count(move c: JsConsumerConfig, n: i64) -> JsConsumerConfig {
+    JsConsumerConfig { max_deliver: n, ..c }
+}
+
+pub fn JsConsumerConfig.max_pending_acks(move c: JsConsumerConfig, n: i64) -> JsConsumerConfig {
+    JsConsumerConfig { max_ack_pending: n, ..c }
+}
+
+pub fn JsConsumerConfig.with_flow_control(move c: JsConsumerConfig, enabled: bool) -> JsConsumerConfig {
+    JsConsumerConfig { flow_control: enabled, ..c }
+}
+
+pub fn JsConsumerConfig.idle_heartbeat_ns(move c: JsConsumerConfig, ns: i64) -> JsConsumerConfig {
+    JsConsumerConfig { idle_heartbeat: ns, ..c }
+}
+
+pub fn JsConsumerConfig.headers_only_mode(move c: JsConsumerConfig, enabled: bool) -> JsConsumerConfig {
+    JsConsumerConfig { headers_only: enabled, ..c }
+}
+
+pub fn JsConsumerConfig.max_batch_size(move c: JsConsumerConfig, n: i64) -> JsConsumerConfig {
+    JsConsumerConfig { max_batch: n, ..c }
+}
+
+pub fn JsConsumerConfig.max_expires_ns(move c: JsConsumerConfig, ns: i64) -> JsConsumerConfig {
+    JsConsumerConfig { max_expires: ns, ..c }
+}
+
+pub fn JsConsumerConfig.max_request_bytes(move c: JsConsumerConfig, n: i64) -> JsConsumerConfig {
+    JsConsumerConfig { max_bytes: n, ..c }
+}
+
+@derive(std.Json, Eq, Show)
+struct JsConsumerCreateRequest {
+    pub stream_name: str,
+    pub config: JsConsumerConfig,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsSequenceInfo {
+    pub consumer_seq: u64 = 0,
+    pub stream_seq: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsConsumerInfo {
+    pub stream_name: str = "",
+    pub name: str = "",
+    pub config: JsConsumerConfig,
+    pub delivered: JsSequenceInfo,
+    pub ack_floor: JsSequenceInfo,
+    pub num_ack_pending: u64 = 0,
+    pub num_redelivered: u64 = 0,
+    pub num_waiting: u64 = 0,
+    pub num_pending: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsConsumerResponse {
+    pub stream_name: str = "",
+    pub name: str = "",
+    pub config: JsConsumerConfig,
+    pub delivered: JsSequenceInfo,
+    pub ack_floor: JsSequenceInfo,
+    pub num_ack_pending: u64 = 0,
+    pub num_redelivered: u64 = 0,
+    pub num_waiting: u64 = 0,
+    pub num_pending: u64 = 0,
+    pub error: Option<JsApiError> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct JsConsumerDeleteResponse {
+    pub success: bool = false,
+    pub error: Option<JsApiError> = .None,
+}
+
+priv fn js_consumer_response_info(move resp: JsConsumerResponse) -> JsConsumerInfo {
+    JsConsumerInfo {
+        stream_name: resp.stream_name,
+        name: resp.name,
+        config: resp.config,
+        delivered: resp.delivered,
+        ack_floor: resp.ack_floor,
+        num_ack_pending: resp.num_ack_pending,
+        num_redelivered: resp.num_redelivered,
+        num_waiting: resp.num_waiting,
+        num_pending: resp.num_pending,
+    }
+}
+
+priv fn js_consumer_name(cfg: JsConsumerConfig) -> str fails { Error } {
+    if cfg.name.len() > 0 {
+        return cfg.name.clone()
+    }
+    if cfg.durable_name.len() > 0 {
+        return cfg.durable_name.clone()
+    }
+    fail Error.Js("consumer name or durable_name is required")
+}
+
+pub fn js_consumer_create(
+    mut c: Conn,
+    stream: str,
+    cfg: JsConsumerConfig,
+    timeout_ms: u64,
+) -> JsConsumerInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let name = js_consumer_name(cfg)?
+    let subject = build_js_api_subject(["CONSUMER", "CREATE", stream.clone(), name])
+    let req = JsConsumerCreateRequest { stream_name: stream.clone(), config: cfg.clone() }
+    let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+    let resp = match try { std.json.decode<JsConsumerResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream consumer create response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    js_consumer_response_info(move resp)
+}
+
+pub fn js_consumer_update(
+    mut c: Conn,
+    stream: str,
+    cfg: JsConsumerConfig,
+    timeout_ms: u64,
+) -> JsConsumerInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_consumer_create(mut c, stream, cfg, timeout_ms)?
+}
+
+pub fn js_consumer_info(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    timeout_ms: u64,
+) -> JsConsumerInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["CONSUMER", "INFO", stream.clone(), consumer.clone()])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsConsumerResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream consumer info response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    js_consumer_response_info(move resp)
+}
+
+pub fn js_consumer_delete(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["CONSUMER", "DELETE", stream.clone(), consumer.clone()])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsConsumerDeleteResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream consumer delete response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    if !resp.success {
+        fail Error.Js("JetStream consumer delete did not report success")
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsPullRequest {
+    pub batch: u64 = 0,
+    pub expires: u64 = 0,
+    pub no_wait: bool = false,
+    pub max_bytes: u64 = 0,
+}
+
+pub fn JsPullRequest.new(batch: u64, expires_ms: u64, no_wait: bool) -> JsPullRequest {
+    JsPullRequest { batch, expires: std.u64.saturating_mul(expires_ms, 1_000_000), no_wait, max_bytes: 0 }
+}
+
+priv fn js_pull_collect(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    req: JsPullRequest,
+    timeout_ms: u64,
+) -> Vec<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let base = conn_next_inbox(mut c)?
+    let inbox = "${base}.pull"
+    let cap = if req.batch > 0 { req.batch + 16 } else { 1024 }
+    let sub_res = try { Conn.subscribe_with(mut c, inbox.clone(), "", 0, cap)? }
+    let sub = match move sub_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+    let subject = build_js_api_subject(["CONSUMER", "MSG", "NEXT", stream.clone(), consumer.clone()])
+    let out: Vec<JsMessage> = []
+    let r: Result<(), Error> = try {
+        match try { Conn.flush_pending(mut c)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let req_text = std.json.encode(req)
+        let req_bytes: [u8] = req_text
+        let om = OutgoingMsg { subject, reply: inbox.clone(), headers: Headers.new(), payload: req_bytes.to_vec() }
+        match try { Conn.publish_msg(mut c, move om)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        match try { Conn.flush_pending(mut c)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let tmo = if timeout_ms > 0 { timeout_ms } else { if req.expires > 0 { req.expires / 1_000_000 + 1000 } else { 2000 } }
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(tmo, 1_000_000))
+        while req.batch == 0 || out.len() < req.batch {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let next_res = try { Sub.next_timeout(mut sub, mut c, deadline - now)? }
+            match move next_res {
+                .Ok(m) => {
+                    if m.status_code != 0 {
+                        if m.status_code == 404 || m.status_code == 408 || m.status_code == 409 {
+                            break
+                        }
+                        if m.status_code == 100 {
+                            continue
+                        }
+                        fail Error.Js("pull consumer status ${m.status_code}: ${m.status_desc}")
+                    }
+                    out.push(JsMessage.from_msg(m))
+                }
+                .Err(Error.Timeout(_)) => break,
+                .Err(e) => fail e,
+            }
+        }
+        ()
+    }
+    Sub.close(move sub)
+    match r {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn js_pull_fetch(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    batch: u64,
+    expires_ms: u64,
+    timeout_ms: u64,
+) -> Vec<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let exp = if expires_ms > 0 { expires_ms } else { if timeout_ms > 0 { timeout_ms } else { 5000 } }
+    js_pull_collect(mut c, stream, consumer, JsPullRequest.new(batch, exp, false), timeout_ms)?
+}
+
+pub fn js_pull_fetch_no_wait(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    batch: u64,
+) -> Vec<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_pull_collect(mut c, stream, consumer, JsPullRequest { batch, expires: 0, no_wait: true, max_bytes: 0 }, 2000)?
+}
+
+pub fn js_pull_consume(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    batch: u64,
+    expires_ms: u64,
+    timeout_ms: u64,
+) -> Vec<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_pull_fetch(mut c, stream, consumer, batch, expires_ms, timeout_ms)?
+}
+
+pub fn js_pull_next(
+    mut c: Conn,
+    stream: str,
+    consumer: str,
+    timeout_ms: u64,
+) -> Option<JsMessage> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let msgs = js_pull_fetch(mut c, stream, consumer, 1, timeout_ms, timeout_ms)?
+    if msgs.len() > 0 {
+        return .Some(msgs[0].clone())
+    }
+    .None
+}
+
+pub linear struct JsPushConsumer {
+    priv sub: Sub,
+    pub stream: str,
+    pub consumer: str,
+    pub deliver_subject: str,
+}
+
+pub fn js_push_subscribe(
+    mut c: Conn,
+    stream: str,
+    cfg: JsConsumerConfig,
+    timeout_ms: u64,
+) -> JsPushConsumer needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if cfg.deliver_subject.len() == 0 {
+        fail Error.Js("push consumer requires deliver_subject")
+    }
+    let info = js_consumer_create(mut c, stream.clone(), cfg, timeout_ms)?
+    let queue = info.config.deliver_group.clone()
+    let deliver_subject = info.config.deliver_subject.clone()
+    let sub_res = try { Conn.subscribe_with(mut c, deliver_subject.clone(), queue, 0, 0)? }
+    match move sub_res {
+        .Ok(sub) => JsPushConsumer { sub, stream: stream.clone(), consumer: info.name.clone(), deliver_subject },
+        .Err(e) => fail e,
+    }
+}
+
+pub fn JsPushConsumer.next(
+    mut p: JsPushConsumer,
+    mut c: Conn,
+    timeout_ms: u64,
+) -> JsMessage needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    while true {
+        let next_res = try { Sub.next_timeout(mut p.sub, mut c, std.u64.saturating_mul(timeout_ms, 1_000_000))? }
+        let m = match move next_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if m.status_code != 0 {
+            if m.status_code == 100 {
+                if m.reply.len() > 0 {
+                    match try { Conn.publish(mut c, m.reply, [])? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail e,
+                    }
+                    match try { Conn.flush_pending(mut c)? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+                continue
+            }
+            if m.status_code == 409 || m.status_code == 404 {
+                fail Error.Js("push consumer ended: ${m.status_desc}")
+            }
+            fail Error.Js("push consumer status ${m.status_code}: ${m.status_desc}")
+        }
+        return JsMessage.from_msg(m)
+    }
+    fail Error.Js("push consumer closed")
+}
+
+pub fn JsPushConsumer.close(move p: JsPushConsumer) {
+    let JsPushConsumer { sub, .. } = move p
+    Sub.close(move sub)
+}
+
+/// Ordered pull consumer that detects sequence gaps and recreates its ephemeral consumer.
+pub struct JsOrderedConsumer {
+    pub stream: str,
+    pub name: str,
+    pub filter_subject: str,
+    pub next_seq: u64,
+    pub timeout_ms: u64,
+}
+
+priv fn js_ordered_config(name: str, filter: str, start_seq: u64) -> JsConsumerConfig {
+    JsConsumerConfig {
+        name: name.clone(),
+        durable_name: "",
+        deliver_policy: "by_start_sequence".clone(),
+        opt_start_seq: start_seq,
+        ack_policy: "none".clone(),
+        replay_policy: "instant".clone(),
+        filter_subject: filter.clone(),
+        ..JsConsumerConfig.default_of()
+    }
+}
+
+priv fn js_ordered_recreate(
+    mut c: Conn,
+    mut oc: JsOrderedConsumer,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream.clone(), oc.name.clone(), oc.timeout_ms)? }
+    match move del {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let cfg = js_ordered_config(oc.name.clone(), oc.filter_subject.clone(), oc.next_seq)
+    let _ = js_consumer_create(mut c, oc.stream.clone(), cfg, oc.timeout_ms)?
+}
+
+pub fn js_ordered_consumer(
+    mut c: Conn,
+    stream: str,
+    filter_subject: str,
+    start_seq: u64,
+    timeout_ms: u64,
+) -> JsOrderedConsumer needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let base = conn_next_inbox(mut c)?
+    let name = std.text.replace(base, ".", "_")
+    let cfg = js_ordered_config(name.clone(), filter_subject.clone(), start_seq)
+    let _ = js_consumer_create(mut c, stream.clone(), cfg, timeout_ms)?
+    JsOrderedConsumer { stream: stream.clone(), name, filter_subject: filter_subject.clone(), next_seq: start_seq, timeout_ms }
+}
+
+pub fn JsOrderedConsumer.next(
+    mut oc: JsOrderedConsumer,
+    mut c: Conn,
+    timeout_ms: u64,
+) -> JsMessage needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let effective = if timeout_ms > 0 { timeout_ms } else { oc.timeout_ms }
+    let attempt: u64 = 0
+    while attempt < 8 {
+        attempt = attempt + 1
+        let fetched: Result<Vec<JsMessage>, Error> = try { js_pull_fetch(mut c, oc.stream.clone(), oc.name.clone(), 1, effective, effective)? }
+        let msgs = match move fetched {
+            .Ok(v) => v,
+            .Err(_) => {
+                js_ordered_recreate(mut c, mut oc)?
+                continue
+            }
+        }
+        if msgs.len() == 0 {
+            // If the consumer vanished, recreate it and try again; otherwise no messages.
+            let info: Result<JsConsumerInfo, Error> = try { js_consumer_info(mut c, oc.stream.clone(), oc.name.clone(), effective)? }
+            match move info {
+                .Ok(_) => fail Error.Timeout("ordered consumer has no pending messages"),
+                .Err(_) => {
+                    js_ordered_recreate(mut c, mut oc)?
+                    continue
+                }
+            }
+        }
+        let msg = msgs[0].clone()
+        if msg.stream_seq == oc.next_seq {
+            oc.next_seq = oc.next_seq + 1
+            return msg
+        }
+        if msg.stream_seq < oc.next_seq {
+            continue
+        }
+        // Sequence gap: if the skipped sequence is still stored, recreate at next_seq.
+        let check: Result<JsStoredMsg, Error> = try { js_stream_get_msg(mut c, oc.stream.clone(), oc.next_seq, effective)? }
+        match move check {
+            .Ok(_) => {
+                js_ordered_recreate(mut c, mut oc)?
+                continue
+            }
+            .Err(_) => {
+                // Skipped sequence(s) were deleted from the stream; advance to the delivered one.
+                oc.next_seq = msg.stream_seq
+            }
+        }
+    }
+    fail Error.Js("ordered consumer could not recover sequence ${oc.next_seq}")
+}
+
+pub fn JsOrderedConsumer.close(
+    mut oc: JsOrderedConsumer,
+    mut c: Conn,
+) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream.clone(), oc.name.clone(), oc.timeout_ms)? }
+    match move del {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}

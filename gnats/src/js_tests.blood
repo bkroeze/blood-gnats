@@ -1,0 +1,332 @@
+namespace gnats
+
+priv fn js_pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn js_start_server(store_dir: str) -> (u16, std.sys.IoChild) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let port = js_pick_port()?
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64()), "-js", "-sd", store_dir.clone()]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 8_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return (port, child)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(25)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+priv fn js_url(port: u16) -> str {
+    "nats://127.0.0.1:${port}"
+}
+
+priv fn js_hdr(key: str, value: str) -> Headers {
+    let h = Headers.new()
+    h.add(key, value)
+    return h
+}
+
+test "JetStream account info and stream CRUD" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-js-stream")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+
+        let acct = js_account_info(mut c, 3000)?
+        assert acct.streams <= 100
+
+        let cfg = JsStreamConfig.new("JS1", ["js.test.>"].to_vec()).memory().max_msgs(100).max_bytes(1048576)
+        let info = js_stream_create(mut c, cfg, 3000)?
+        assert info.config.name == "JS1"
+        assert info.config.storage == "memory"
+        assert info.config.max_msgs == 100
+        assert info.state.messages == 0
+
+        let info2 = js_stream_info(mut c, "JS1", 3000)?
+        assert info2.config.name == "JS1"
+
+        let updated = JsStreamConfig.new("JS1", ["js.test.>"].to_vec()).memory().max_msgs(200)
+        let info3 = js_stream_update(mut c, updated, 3000)?
+        assert info3.config.max_msgs == 200
+
+        let list = js_stream_list(mut c, 3000)?
+        assert list.len() >= 1
+        let names = js_stream_names(mut c, 3000)?
+        assert names.contains("JS1")
+
+        let payloads: Vec<Vec<u8>> = [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
+        for p in payloads {
+            match try { Conn.publish(mut c, "js.test.x", p.view_of())? } {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+        }
+        match try { Conn.flush(mut c)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let after = js_stream_info(mut c, "JS1", 3000)?
+        assert after.state.messages == 3
+        assert after.state.last_seq == 3
+
+        let m1 = js_stream_get_msg(mut c, "JS1", 1, 3000)?
+        assert m1.subject == "js.test.x"
+        assert m1.seq == 1
+        assert m1.payload == b"one"
+
+        let mlast = js_stream_get_last_msg(mut c, "JS1", "js.test.>", 3000)?
+        assert mlast.seq == 3
+        assert mlast.payload == b"three"
+
+        js_stream_delete_msg(mut c, "JS1", 2, 3000)?
+        let after_del = js_stream_info(mut c, "JS1", 3000)?
+        assert after_del.state.messages == 2
+
+        let purged = js_stream_purge(mut c, "JS1", 3000)?
+        assert purged == 2
+        let after_purge = js_stream_info(mut c, "JS1", 3000)?
+        assert after_purge.state.messages == 0
+
+        js_stream_delete(mut c, "JS1", 3000)?
+        let missing: Result<JsStreamInfo, Error> = try { js_stream_info(mut c, "JS1", 3000)? }
+        match missing {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "JetStream sync and async publish with dedup and expected headers" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-js-pub")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+
+        let cfg = JsStreamConfig.new("JSPUB", ["pub.>"].to_vec()).memory().duplicate_window_ns(120_000_000_000)
+        let _ = js_stream_create(mut c, cfg, 3000)?
+
+        let h = Headers.new()
+        h.add(JS_MSG_ID_HDR, "id-1")
+        let ack1 = js_publish(mut c, "pub.x", b"first", h.clone(), 3000)?
+        assert ack1.stream == "JSPUB"
+        assert ack1.seq == 1
+        assert !ack1.duplicate
+        let ack_dup = js_publish(mut c, "pub.x", b"first-again", h.clone(), 3000)?
+        assert ack_dup.seq == 1
+        assert ack_dup.duplicate
+
+        let eh = Headers.new()
+        eh.add(JS_EXPECTED_STREAM_HDR, "JSPUB")
+        eh.add(JS_EXPECTED_LAST_SEQ_HDR, "1")
+        let ack2 = js_publish(mut c, "pub.x", b"second", eh, 3000)?
+        assert ack2.seq == 2
+
+        let wrong_stream = Headers.new()
+        wrong_stream.add(JS_EXPECTED_STREAM_HDR, "WRONG")
+        let bad1: Result<JsPubAck, Error> = try { js_publish(mut c, "pub.x", b"no", wrong_stream, 3000)? }
+        match bad1 {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+        let wrong_seq = Headers.new()
+        wrong_seq.add(JS_EXPECTED_LAST_SEQ_HDR, "99")
+        let bad2: Result<JsPubAck, Error> = try { js_publish(mut c, "pub.x", b"no", wrong_seq, 3000)? }
+        match bad2 {
+            .Err(Error.Js(_)) => assert true,
+            _ => assert false,
+        }
+
+        let p = js_async_publisher(4)
+        let backpressured: u64 = 0
+        let i: u64 = 0
+        while i < 10 {
+            let res = js_async_publish(mut p, mut c, "pub.async", b"a", Headers.new(), 3000)?
+            match res {
+                .Some(_) => backpressured = backpressured + 1,
+                .None => (),
+            }
+            i = i + 1
+        }
+        assert backpressured >= 1
+        let acks = js_async_wait_all(mut c, mut p, 5000)?
+        assert acks.len() == 10
+        assert js_async_publisher(4).pending_count() == 0
+        let final = js_stream_info(mut c, "JSPUB", 3000)?
+        assert final.state.messages == 12
+    }
+}
+
+test "JetStream pull, push, ordered consumers and ack lifecycle" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-js-cons")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+
+        let cfg = JsStreamConfig.new("JSCONS", ["cons.>"].to_vec()).memory()
+        let _ = js_stream_create(mut c, cfg, 3000)?
+        let i: u64 = 0
+        while i < 5 {
+            let payload = "msg-${i + 1}".clone()
+            let pb: [u8] = payload
+            let _ = js_publish(mut c, "cons.x", pb, Headers.new(), 3000)?
+            i = i + 1
+        }
+
+        let pull_cfg = JsConsumerConfig.durable("pull1")
+        let cinfo = js_consumer_create(mut c, "JSCONS", pull_cfg, 3000)?
+        assert cinfo.name == "pull1"
+        let cinfo2 = js_consumer_info(mut c, "JSCONS", "pull1", 3000)?
+        assert cinfo2.name == "pull1"
+
+        let batch1 = js_pull_fetch(mut c, "JSCONS", "pull1", 2, 2000, 3000)?
+        assert batch1.len() == 2
+        assert batch1[0].stream_seq == 1
+        assert batch1[1].stream_seq == 2
+        batch1[0].ack(mut c)?
+        batch1[1].double_ack(mut c, 3000)?
+
+        let batch2 = js_pull_fetch(mut c, "JSCONS", "pull1", 1, 2000, 3000)?
+        assert batch2.len() == 1
+        assert batch2[0].stream_seq == 3
+        batch2[0].in_progress(mut c)?
+        batch2[0].term(mut c)?
+
+        let batch3 = js_pull_fetch(mut c, "JSCONS", "pull1", 10, 500, 1000)?
+        assert batch3.len() == 2
+        assert batch3[0].stream_seq == 4
+        assert batch3[1].stream_seq == 5
+        batch3[0].ack(mut c)?
+        batch3[1].ack(mut c)?
+
+        // A single-message filtered consumer makes nak/redelivery deterministic.
+        let single_payload: [u8] = b"single"
+        let _ = js_publish(mut c, "cons.single", single_payload, Headers.new(), 3000)?
+        let nak_cfg = JsConsumerConfig.durable("nak1").filter("cons.single")
+        let _ = js_consumer_create(mut c, "JSCONS", nak_cfg, 3000)?
+        let n1 = js_pull_fetch(mut c, "JSCONS", "nak1", 1, 2000, 3000)?
+        assert n1.len() == 1
+        assert n1[0].stream_seq == 6
+        n1[0].nak(mut c)?
+        let n2 = js_pull_fetch(mut c, "JSCONS", "nak1", 1, 2000, 3000)?
+        assert n2.len() == 1
+        assert n2[0].stream_seq == 6
+        assert n2[0].num_delivered >= 2
+        n2[0].ack(mut c)?
+
+        let delay_cfg = JsConsumerConfig.durable("delay1").filter("cons.single")
+        let _ = js_consumer_create(mut c, "JSCONS", delay_cfg, 3000)?
+        let d1 = js_pull_fetch(mut c, "JSCONS", "delay1", 1, 2000, 3000)?
+        assert d1.len() == 1
+        assert d1[0].stream_seq == 6
+        d1[0].nak_with_delay(mut c, 50)?
+        let d2 = js_pull_fetch(mut c, "JSCONS", "delay1", 1, 2000, 3000)?
+        assert d2.len() == 1
+        assert d2[0].stream_seq == 6
+        assert d2[0].num_delivered >= 2
+        d2[0].term(mut c)?
+
+        // fetch_no_wait returns available messages and empty when none remain.
+        let nw_cfg = JsConsumerConfig.durable("nowait1").filter("cons.x")
+        let _ = js_consumer_create(mut c, "JSCONS", nw_cfg, 3000)?
+        let nw1 = js_pull_fetch_no_wait(mut c, "JSCONS", "nowait1", 10)?
+        assert nw1.len() == 5
+        let nw2 = js_pull_fetch_no_wait(mut c, "JSCONS", "nowait1", 10)?
+        assert nw2.len() == 0
+
+        // Consumer update (idempotent config) and single-message pull helpers.
+        let cinfo3 = js_consumer_info(mut c, "JSCONS", "pull1", 3000)?
+        let _ = js_consumer_update(mut c, "JSCONS", cinfo3.config.clone(), 3000)?
+        let next_cfg = JsConsumerConfig.durable("next1").filter("cons.x")
+        let _ = js_consumer_create(mut c, "JSCONS", next_cfg, 3000)?
+        let nx = js_pull_next(mut c, "JSCONS", "next1", 2000)?
+        match nx {
+            .Some(m) => {
+                assert m.stream_seq == 1
+                m.ack(mut c)?
+            }
+            .None => assert false,
+        }
+
+        // Push consumer.
+        let push_cfg = JsConsumerConfig.durable("push1").filter("cons.push").deliver_to("push.deliver.js1")
+        let push = js_push_subscribe(mut c, "JSCONS", push_cfg, 3000)?
+        let push_res: Result<(), Error> = try {
+            let pb: [u8] = b"push-msg"
+            let _ = js_publish(mut c, "cons.push", pb, Headers.new(), 3000)?
+            let pm = push.next(mut c, 3000)?
+            assert pm.payload == b"push-msg"
+            assert pm.stream == "JSCONS"
+            pm.ack(mut c)?
+            ()
+        }
+        push.close()
+        match move push_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        // Ordered consumer: consume in order, survive consumer deletion, recreate at next sequence.
+        let ocfg = JsStreamConfig.new("JSORD", ["ord.>"].to_vec()).memory()
+        let _ = js_stream_create(mut c, ocfg, 3000)?
+        let oi: u64 = 0
+        while oi < 5 {
+            let pb: [u8] = b"o"
+            let _ = js_publish(mut c, "ord.x", pb, Headers.new(), 3000)?
+            oi = oi + 1
+        }
+        let ordered_res: Result<(), Error> = try {
+            let oc = js_ordered_consumer(mut c, "JSORD", "", 1, 2000)?
+            let om1 = oc.next(mut c, 2000)?
+            assert om1.stream_seq == 1
+            let om2 = oc.next(mut c, 2000)?
+            assert om2.stream_seq == 2
+            // Delete the ephemeral consumer to force recreation at next_seq=3.
+            js_consumer_delete(mut c, "JSORD", oc.name.clone(), 3000)?
+            let om3 = oc.next(mut c, 2000)?
+            assert om3.stream_seq == 3
+            let om4 = oc.next(mut c, 2000)?
+            assert om4.stream_seq == 4
+            let om5 = oc.next(mut c, 2000)?
+            assert om5.stream_seq == 5
+            oc.close(mut c)
+            ()
+        }
+        match move ordered_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        js_consumer_delete(mut c, "JSCONS", "pull1", 3000)?
+    }
+}

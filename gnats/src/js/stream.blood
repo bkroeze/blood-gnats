@@ -1,0 +1,212 @@
+/// JetStream Stream management: create, update, info, delete, purge, list, get/delete message.
+namespace gnats
+
+priv fn js_need_stream(cfg: JsStreamConfig) fails { Error } {
+    if cfg.name.len() == 0 {
+        fail Error.Js("stream name is required")
+    }
+}
+
+priv fn js_decode_stream_response(body: str, op: str) -> JsStreamInfo fails { Error } {
+    let resp = match try { std.json.decode<JsStreamResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream ${op} response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    JsStreamInfo { config: resp.config, created: resp.created, state: resp.state }
+}
+
+pub fn js_stream_create(
+    mut c: Conn,
+    cfg: JsStreamConfig,
+    timeout_ms: u64,
+) -> JsStreamInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_need_stream(cfg)?
+    let subject = build_js_api_subject(["STREAM", "CREATE", cfg.name.clone()])
+    let payload = std.json.encode(cfg)
+    let body = js_api_request(mut c, subject, payload, timeout_ms)?
+    js_decode_stream_response(body, "stream create")?
+}
+
+pub fn js_stream_update(
+    mut c: Conn,
+    cfg: JsStreamConfig,
+    timeout_ms: u64,
+) -> JsStreamInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_need_stream(cfg)?
+    let subject = build_js_api_subject(["STREAM", "UPDATE", cfg.name.clone()])
+    let payload = std.json.encode(cfg)
+    let body = js_api_request(mut c, subject, payload, timeout_ms)?
+    js_decode_stream_response(body, "stream update")?
+}
+
+pub fn js_stream_info(
+    mut c: Conn,
+    stream: str,
+    timeout_ms: u64,
+) -> JsStreamInfo needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "INFO", stream.clone()])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    js_decode_stream_response(body, "stream info")?
+}
+
+pub fn js_stream_delete(
+    mut c: Conn,
+    stream: str,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "DELETE", stream.clone()])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamDeleteResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream stream delete response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    if !resp.success {
+        fail Error.Js("JetStream stream delete did not report success")
+    }
+}
+
+pub fn js_stream_purge(
+    mut c: Conn,
+    stream: str,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "PURGE", stream.clone()])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamPurgeResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream stream purge response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    resp.purged
+}
+
+pub fn js_stream_list(
+    mut c: Conn,
+    timeout_ms: u64,
+) -> Vec<JsStreamInfo> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "LIST"])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamListResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream stream list response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    resp.streams.clone()
+}
+
+pub fn js_stream_names(
+    mut c: Conn,
+    timeout_ms: u64,
+) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "NAMES"])
+    let body = js_api_request(mut c, subject, "{}", timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamNamesResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream stream names response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    resp.streams.clone()
+}
+
+priv fn js_decode_stored_msg(
+    msg_json: JsStoredMsgJson,
+) -> JsStoredMsg fails { Error } {
+    let payload: Vec<u8> = []
+    if msg_json.data.len() > 0 {
+        let data_bytes: [u8] = msg_json.data
+        match try { std.enc.base64_decode_vec(data_bytes, std.enc.Base64.Standard)? } {
+            .Ok(v) => payload = v,
+            .Err(e) => fail Error.Js("invalid base64 payload in stored message: ${std.text.show(e)}"),
+        }
+    }
+    let headers = Headers.new()
+    if msg_json.hdrs.len() > 0 {
+        let hdr_str: [u8] = msg_json.hdrs
+        let hdr_bytes = match try { std.enc.base64_decode_vec(hdr_str, std.enc.Base64.Standard)? } {
+            .Ok(v) => v,
+            .Err(e) => fail Error.Js("invalid base64 headers in stored message: ${std.text.show(e)}"),
+        }
+        match try { parse_headers(hdr_bytes.view_of())? } {
+            .Ok(parsed) => headers = move parsed.headers,
+            .Err(e) => fail Error.Js("invalid stored message headers: ${std.text.show(e)}"),
+        }
+    }
+    JsStoredMsg { subject: msg_json.subject.clone(), seq: msg_json.seq, time: msg_json.time.clone(), headers, payload }
+}
+
+pub fn js_stream_get_msg(
+    mut c: Conn,
+    stream: str,
+    seq: u64,
+    timeout_ms: u64,
+) -> JsStoredMsg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "MSG", "GET", stream.clone()])
+    let req = JsMsgGetRequest { seq, last_by_subj: "", next_by_subj: "" }
+    let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+    let resp = match try { std.json.decode<JsMsgGetResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream get_msg response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    match resp.message {
+        .Some(m) => js_decode_stored_msg(m)?,
+        .None => fail Error.Js("JetStream message not found"),
+    }
+}
+
+pub fn js_stream_get_last_msg(
+    mut c: Conn,
+    stream: str,
+    filter_subject: str,
+    timeout_ms: u64,
+) -> JsStoredMsg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "MSG", "GET", stream.clone()])
+    let req = JsMsgGetRequest { seq: 0, last_by_subj: filter_subject.clone(), next_by_subj: "" }
+    let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+    let resp = match try { std.json.decode<JsMsgGetResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream get_last_msg response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    match resp.message {
+        .Some(m) => js_decode_stored_msg(m)?,
+        .None => fail Error.Js("JetStream message not found"),
+    }
+}
+
+pub fn js_stream_delete_msg(
+    mut c: Conn,
+    stream: str,
+    seq: u64,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "MSG", "DELETE", stream.clone()])
+    let req = JsMsgDeleteRequest { seq, no_erase: false }
+    let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamDeleteResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream delete_msg response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    if !resp.success {
+        fail Error.Js("JetStream delete_msg did not report success")
+    }
+}

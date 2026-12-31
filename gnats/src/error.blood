@@ -16,4 +16,5 @@ pub enum Error {
     PayloadTooLarge,
     Unsupported(str),
     ReconnectExhausted,
+    Js(str),
 }

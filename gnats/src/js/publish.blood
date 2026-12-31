@@ -1,0 +1,235 @@
+/// JetStream publish: sync PubAck and pipelined async publish with PubAckFuture/backpressure.
+namespace gnats
+
+pub const JS_MSG_ID_HDR: str = "Nats-Msg-Id"
+pub const JS_EXPECTED_STREAM_HDR: str = "Nats-Expected-Stream"
+pub const JS_EXPECTED_LAST_SEQ_HDR: str = "Nats-Expected-Last-Sequence"
+pub const JS_EXPECTED_LAST_SUBJ_SEQ_HDR: str = "Nats-Expected-Last-Subject-Sequence"
+pub const JS_EXPECTED_LAST_MSG_ID_HDR: str = "Nats-Expected-Last-Msg-Id"
+pub const JS_MSG_ROLLUP_HDR: str = "Nats-Rollup"
+
+pub struct JsPubAckFuture {
+    pub reply_subject: str,
+    pub ack: Option<JsPubAck>,
+}
+
+pub struct JsAsyncPublisher {
+    pub max_ack_pending: u64,
+    priv pending: Vec<JsPubAckFuture>,
+    priv unmatched: Vec<Msg>,
+    priv acks: Vec<JsPubAck>,
+}
+
+pub fn js_async_publisher(max_ack_pending: u64) -> JsAsyncPublisher {
+    let cap = if max_ack_pending == 0 { 1 } else { max_ack_pending }
+    JsAsyncPublisher { max_ack_pending: cap, pending: [], unmatched: [], acks: [] }
+}
+
+pub fn JsAsyncPublisher.pending_count(p: JsAsyncPublisher) -> u64 {
+    p.pending.len()
+}
+
+pub fn JsAsyncPublisher.acked(p: JsAsyncPublisher) -> Vec<JsPubAck> {
+    p.acks.clone()
+}
+
+priv fn js_parse_pub_ack(body: str) -> JsPubAck fails { Error } {
+    let resp = match try { std.json.decode<JsPubAckResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream publish ack: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    if resp.stream.len() == 0 {
+        fail Error.Js("JetStream publish ack missing stream")
+    }
+    JsPubAck { stream: resp.stream, seq: resp.seq, duplicate: resp.duplicate, domain: resp.domain }
+}
+
+/// Synchronous JetStream publish: sends headers (for Msg-Id / Expected-* semantics) and waits for PubAck.
+pub fn js_publish(
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+    headers: Headers,
+    timeout_ms: u64,
+) -> JsPubAck needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let om = OutgoingMsg { subject: subject.clone(), reply: "", headers: headers.clone(), payload: payload.to_vec() }
+    let res = try { Conn.request_msg(mut c, move om, timeout_ms)? }
+    match move res {
+        .Ok(m) => {
+            if m.status_code == STATUS_NO_RESPONDERS && m.payload.len() == 0 {
+                fail Error.Js("no JetStream stream for subject ${subject}")
+            }
+            let body = std.text.from_utf8_lossy(m.payload.view_of())
+            js_parse_pub_ack(body)?
+        }
+        .Err(Error.NoResponders) => fail Error.Js("no JetStream stream for subject ${subject}"),
+        .Err(Error.Timeout(_)) => fail Error.Timeout("JetStream publish timed out"),
+        .Err(e) => fail e,
+    }
+}
+
+/// Sends an async JetStream publish with a fresh inbox reply subject; does not wait for PubAck.
+pub fn js_publish_async(
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+    headers: Headers,
+) -> JsPubAckFuture needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let inbox = conn_next_inbox(mut c)?
+    let om = OutgoingMsg { subject: subject.clone(), reply: inbox.clone(), headers: headers.clone(), payload: payload.to_vec() }
+    let res = try { Conn.publish_msg(mut c, move om)? }
+    match move res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    JsPubAckFuture { reply_subject: inbox, ack: .None }
+}
+
+priv fn js_resolve_inbox_msg(mut p: JsAsyncPublisher, move m: Msg) -> Option<JsPubAck> fails { Error } {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < p.pending.len() {
+        if p.pending[i].reply_subject == m.subject {
+            found = .Some(i)
+            break
+        }
+        i = i + 1
+    }
+    match found {
+        .Some(idx) => {
+            let body = std.text.from_utf8_lossy(m.payload.view_of())
+            let ack = js_parse_pub_ack(body)?
+            let _ = p.pending.try_remove(idx)
+            p.acks.push(ack.clone())
+            .Some(ack)
+        }
+        .None => {
+            p.unmatched.push(move m)
+            .None
+        }
+    }
+}
+
+priv fn js_find_unmatched_match(p: JsAsyncPublisher) -> Option<u64> {
+    let ui: u64 = 0
+    while ui < p.unmatched.len() {
+        let subj = p.unmatched[ui].subject.clone()
+        let pi: u64 = 0
+        while pi < p.pending.len() {
+            if p.pending[pi].reply_subject == subj {
+                return .Some(ui)
+            }
+            pi = pi + 1
+        }
+        ui = ui + 1
+    }
+    .None
+}
+
+/// Resolves one pending async publish, flushing buffered publishes first and enforcing the
+/// publisher's max_ack_pending backpressure.
+pub fn js_async_wait_one(
+    mut c: Conn,
+    mut p: JsAsyncPublisher,
+    timeout_ms: u64,
+) -> JsPubAck needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if p.pending.len() == 0 {
+        fail Error.Js("no pending async publishes")
+    }
+    match try { Conn.flush_pending(mut c)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    let deadline = if timeout_ms == 0 { std.u64.MAX } else { std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000)) }
+    while true {
+        // Check previously stashed replies for a pending future.
+        match js_find_unmatched_match(p) {
+            .Some(ui) => {
+                let taken = p.unmatched.try_remove(ui)
+                match taken {
+                    .Some(m) => {
+                        let res = try { js_resolve_inbox_msg(mut p, move m)? }
+                        match move res {
+                            .Ok(.Some(ack)) => return ack,
+                            .Ok(.None) => (),
+                            .Err(e) => fail e,
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+        match c.inbox.try_recv() {
+            .Ok(m) => {
+                let res = try { js_resolve_inbox_msg(mut p, move m)? }
+                match move res {
+                    .Ok(.Some(ack)) => return ack,
+                    .Ok(.None) => (),
+                    .Err(e) => fail e,
+                }
+                continue
+            }
+            .Err(_) => (),
+        }
+        let now = std.sys.Clock.now()
+        if deadline != std.u64.MAX && now >= deadline {
+            fail Error.Timeout("async JetStream publish timeout")
+        }
+        let wait_ns: Option<u64> = if deadline == std.u64.MAX { .None } else { .Some(deadline - now) }
+        let n = match try { Conn.poll(mut c, wait_ns)? } {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if n == 0 && deadline != std.u64.MAX {
+            fail Error.Timeout("async JetStream publish timeout")
+        }
+    }
+    fail Error.Timeout("async JetStream publish timeout")
+}
+
+/// Publishes asynchronously, waiting for one old ack when `max_ack_pending` is reached.
+pub fn js_async_publish(
+    mut p: JsAsyncPublisher,
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+    headers: Headers,
+    timeout_ms: u64,
+) -> Option<JsPubAck> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let backpressured: Option<JsPubAck> = .None
+    if p.pending.len() >= p.max_ack_pending {
+        let ack_res = try { js_async_wait_one(mut c, mut p, timeout_ms)? }
+        let ack = match move ack_res {
+            .Ok(a) => a,
+            .Err(e) => fail e,
+        }
+        backpressured = .Some(ack)
+    }
+    let fut_res = try { js_publish_async(mut c, subject, payload, headers)? }
+    let fut = match move fut_res {
+        .Ok(f) => f,
+        .Err(e) => fail e,
+    }
+    p.pending.push(fut)
+    backpressured
+}
+
+/// Waits for every pending async publish and returns all acks collected by this publisher.
+pub fn js_async_wait_all(
+    mut c: Conn,
+    mut p: JsAsyncPublisher,
+    timeout_ms: u64,
+) -> Vec<JsPubAck> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match try { Conn.flush_pending(mut c)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    while p.pending.len() > 0 {
+        let _ack = js_async_wait_one(mut c, mut p, timeout_ms)?
+    }
+    p.acks.clone()
+}

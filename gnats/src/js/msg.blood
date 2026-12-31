@@ -1,0 +1,165 @@
+/// JetStream delivery message wrapper with metadata and ack lifecycle.
+namespace gnats
+
+pub struct JsMessage {
+    pub subject: str,
+    pub reply: str,
+    pub payload: Vec<u8>,
+    pub headers: Headers,
+    pub status_code: u16,
+    pub status_desc: str,
+    pub stream: str,
+    pub consumer: str,
+    pub num_delivered: u64,
+    pub stream_seq: u64,
+    pub consumer_seq: u64,
+    pub timestamp_ns: u64,
+    pub num_pending: u64,
+}
+
+pub fn JsMessage.is_control(m: JsMessage) -> bool {
+    m.status_code != 0
+}
+
+pub fn JsMessage.is_no_messages(m: JsMessage) -> bool {
+    m.status_code == 404
+}
+
+priv fn js_parse_u64_token(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn js_parse_ack_metadata(reply: str) -> (str, str, u64, u64, u64, u64, u64) {
+    let parts = reply.split(".")
+    if parts.len() < 9 {
+        return ("", "", 0, 0, 0, 0, 0)
+    }
+    let base = parts.len() - 7
+    let stream = parts[base].clone()
+    let consumer = parts[base + 1].clone()
+    let delivered = js_parse_u64_token(parts[base + 2])
+    let stream_seq = js_parse_u64_token(parts[base + 3])
+    let consumer_seq = js_parse_u64_token(parts[base + 4])
+    let ts = js_parse_u64_token(parts[base + 5])
+    let pending = js_parse_u64_token(parts[base + 6])
+    (stream, consumer, delivered, stream_seq, consumer_seq, ts, pending)
+}
+
+pub fn JsMessage.from_msg(m: Msg) -> JsMessage {
+    let (stream, consumer, delivered, stream_seq, consumer_seq, ts, pending) = js_parse_ack_metadata(m.reply)
+    JsMessage {
+        subject: m.subject.clone(),
+        reply: m.reply.clone(),
+        payload: m.payload.clone(),
+        headers: m.headers.clone(),
+        status_code: m.status_code,
+        status_desc: m.status_desc.clone(),
+        stream,
+        consumer,
+        num_delivered: delivered,
+        stream_seq,
+        consumer_seq,
+        timestamp_ns: ts,
+        num_pending: pending,
+    }
+}
+
+/// Acks the message (`+ACK`) and flushes pending writes.
+pub fn JsMessage.ack(
+    m: JsMessage,
+    mut c: Conn,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    js_msg_ack_payload(m, mut c, b"+ACK".to_vec(), 0)?
+}
+
+/// Double-acks (`+ACK` + request/reply confirmation from the server).
+pub fn JsMessage.double_ack(
+    m: JsMessage,
+    mut c: Conn,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    match try { Conn.request_with_timeout(mut c, m.reply, b"+ACK", timeout_ms)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Negative-acks the message (`-NAK`); optional delay in milliseconds schedules redelivery.
+pub fn JsMessage.nak(
+    m: JsMessage,
+    mut c: Conn,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    js_msg_ack_payload(m, mut c, b"-NAK".to_vec(), 0)?
+}
+
+pub fn JsMessage.nak_with_delay(
+    m: JsMessage,
+    mut c: Conn,
+    delay_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    let delay_ns = std.u64.saturating_mul(delay_ms, 1_000_000)
+    let payload = "{\"delay\": ${delay_ns}}".clone()
+    let bytes: [u8] = payload
+    let full = std.bytes.Bytes.with_capacity(bytes.len() + 6)
+    full.push_str("-NAK ")
+    full.push_bytes(bytes)
+    js_msg_ack_raw(m, mut c, full.into_vec())?
+}
+
+/// Resets the redelivery timer (`+WPI`).
+pub fn JsMessage.in_progress(
+    m: JsMessage,
+    mut c: Conn,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    js_msg_ack_payload(m, mut c, b"+WPI".to_vec(), 0)?
+}
+
+/// Terminates the message so it is not redelivered (`+TERM`).
+pub fn JsMessage.term(
+    m: JsMessage,
+    mut c: Conn,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    js_msg_ack_payload(m, mut c, b"+TERM".to_vec(), 0)?
+}
+
+priv fn js_msg_ack_payload(
+    m: JsMessage,
+    mut c: Conn,
+    payload: Vec<u8>,
+    _delay: u64,
+) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    js_msg_ack_raw(m, mut c, payload)?
+}
+
+priv fn js_msg_ack_raw(
+    m: JsMessage,
+    mut c: Conn,
+    payload: Vec<u8>,
+) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match try { Conn.publish(mut c, m.reply, payload.view_of())? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match try { Conn.flush_pending(mut c)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
