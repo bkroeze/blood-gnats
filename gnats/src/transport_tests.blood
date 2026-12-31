@@ -1,0 +1,221 @@
+namespace gnats
+
+@derive(Copy, Eq, Show)
+priv struct PollCounter {
+    pub opens: u64,
+    pub closes: u64,
+}
+
+priv layer CountingPoll(
+    counter: std.sync.Shared<std.sync.Mutex<PollCounter>>,
+): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p = std.sys.Poll.open()?
+        std.sync.Shared.with_mutex<PollCounter, ()>(counter, |mut c: PollCounter| {
+            c.opens = c.opens + 1u64
+            ()
+        })
+        p
+    }
+
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+        std.sync.Shared.with_mutex<PollCounter, ()>(counter, |mut c: PollCounter| {
+            c.closes = c.closes + 1u64
+            ()
+        })
+    }
+}
+
+priv fn ws_state(move ctrl: std.bytes.Bytes, move rx: std.bytes.Bytes) -> WsState {
+    WsState {
+        rx,
+        out: std.bytes.Bytes.with_capacity(0),
+        out_pos: 0u64,
+        out_from: 0u64,
+        out_app_len: 0u64,
+        ctrl,
+        ctrl_pos: 0u64,
+        rng: 0x123456789ABCDEF0u64,
+        peer_closed: false,
+        frag_active: false,
+    }
+}
+
+priv fn transport_with_ws(move ctrl: std.bytes.Bytes, move rx: std.bytes.Bytes) -> Transport {
+    Transport {
+        raw: RawStream { fd: .None, tls: .None },
+        ws: .Some(ws_state(move ctrl, move rx)),
+    }
+}
+
+test "ws masking PRNG produces distinct non-constant keys" {
+    let c0 = std.bytes.Bytes.with_capacity(0)
+    let r0 = std.bytes.Bytes.with_capacity(0)
+    let w = ws_state(move c0, move r0)
+    let a = ws_next_u32(mut w)
+    let b = ws_next_u32(mut w)
+    let c = ws_next_u32(mut w)
+    assert a != 0xFFFFFFFFu32
+    assert b != 0xFFFFFFFFu32
+    assert c != 0xFFFFFFFFu32
+    assert a != b
+    assert b != c
+    assert a != c
+}
+
+priv fn ws_header_64(payload_len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_byte(0x82u8)
+    b.push_byte(127u8)
+    b.push_u64_be(payload_len)
+    b
+}
+
+test "ws_parse_header rejects u64.MAX and oversized frame lengths without trapping" {
+    let max_len = ws_header_64(std.u64.MAX)
+    let res_max: Result<Option<(u64, u8, bool, bool, u64, [u8; 4])>, Error> = try {
+        ws_parse_header(max_len)?
+    }
+    match move res_max {
+        .Err(Error.Protocol(_)) => assert true,
+        _ => assert false,
+    }
+
+    let too_big = ws_header_64(WS_FRAME_BYTES_MAX + 1u64)
+    let res_big: Result<Option<(u64, u8, bool, bool, u64, [u8; 4])>, Error> = try {
+        ws_parse_header(too_big)?
+    }
+    match move res_big {
+        .Err(Error.Protocol(_)) => assert true,
+        _ => assert false,
+    }
+
+    let exact = ws_header_64(WS_FRAME_BYTES_MAX)
+    let res_exact: Result<Option<(u64, u8, bool, bool, u64, [u8; 4])>, Error> = try {
+        ws_parse_header(exact)?
+    }
+    match move res_exact {
+        .Ok(.None) => assert true,
+        _ => assert false,
+    }
+}
+
+test "ws_parse_header accepts a valid small frame" {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_byte(0x82u8)
+    b.push_byte(2u8)
+    b.push_byte(0xAAu8)
+    b.push_byte(0xBBu8)
+    let res: Result<Option<(u64, u8, bool, bool, u64, [u8; 4])>, Error> = try {
+        ws_parse_header(b)?
+    }
+    match move res {
+        .Ok(.Some(info)) => {
+            let (hdr_len, opcode, fin, masked, payload_len, _mask) = info
+            assert hdr_len == 2u64
+            assert opcode == 2u8
+            assert fin
+            assert !masked
+            assert payload_len == 2u64
+        }
+        _ => assert false,
+    }
+}
+
+test "Transport preserves WebSocket state when send/recv/flush fails" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tx = std.bytes.Bytes.with_capacity(4)
+        tx.push_str("hi")
+        let c1 = std.bytes.Bytes.with_capacity(0)
+        let r1 = std.bytes.Bytes.with_capacity(0)
+        let t1 = transport_with_ws(move c1, move r1)
+        let r1: Result<SendStep, Error> = try { Transport.try_send_from(mut t1, tx, 0u64)? }
+        assert r1 is .Err(_)
+        assert Transport.is_ws(t1)
+        Transport.close(move t1)
+
+        let c2 = std.bytes.Bytes.with_capacity(0)
+        let r2 = std.bytes.Bytes.with_capacity(0)
+        let t2 = transport_with_ws(move c2, move r2)
+        let dst = std.bytes.Bytes.with_capacity(0)
+        let r2: Result<RecvStep, Error> = try { Transport.try_recv(mut t2, mut dst, 64u64)? }
+        assert r2 is .Err(_)
+        assert Transport.is_ws(t2)
+        Transport.close(move t2)
+
+        let ctrl = std.bytes.Bytes.with_capacity(2)
+        ctrl.push_byte(0x8Au8)
+        ctrl.push_byte(0u8)
+        let r3 = std.bytes.Bytes.with_capacity(0)
+        let t3 = transport_with_ws(move ctrl, move r3)
+        let r3: Result<FlushStep, Error> = try { Transport.try_flush(mut t3)? }
+        assert r3 is .Err(_)
+        assert Transport.is_ws(t3)
+        Transport.close(move t3)
+    }
+}
+
+test "ws_append_pong appends without truncating a partial control frame" {
+    let initial_ctrl = std.bytes.Bytes.with_capacity(8)
+    initial_ctrl.push_byte(0x8Au8)
+    initial_ctrl.push_byte(0x80u8)
+    initial_ctrl.push_byte(0xAAu8)
+    let empty_rx = std.bytes.Bytes.with_capacity(0)
+    let w = ws_state(move initial_ctrl, move empty_rx)
+    ws_append_pong(mut w, b"x")?
+    // 3 old bytes + 2 header + 4 mask + 1 payload byte.
+    assert w.ctrl.len() == 10u64
+    assert w.ctrl.byte(0) == 0x8Au8
+    assert w.ctrl.byte(1) == 0x80u8
+    assert w.ctrl.byte(2) == 0xAAu8
+    assert w.ctrl.byte(3) == 0x8Au8
+}
+
+test "failed WebSocket upgrade closes its temporary poller" {
+    let counter = std.sync.Shared.new_mutex<PollCounter>(PollCounter { opens: 0u64, closes: 0u64 })
+    defer std.sync.Shared.release_mutex<PollCounter>(move counter)
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, CountingPoll(counter) } {
+        let t = Transport {
+            raw: RawStream { fd: .None, tls: .None },
+            ws: .None,
+        }
+        let res: Result<(), Error> = try { Transport.upgrade_ws(mut t, "localhost:4222", 1_000_000u64)? }
+        assert res is .Err(_)
+        assert !Transport.is_ws(t)
+        Transport.close(move t)
+    }
+    let counts = std.sync.Shared.with_mutex<PollCounter, PollCounter>(counter, |mut c: PollCounter| c)
+    assert counts.opens == 1u64
+    assert counts.closes == 1u64
+}

@@ -2,6 +2,8 @@
 namespace gnats
 
 pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_FRAME_BYTES_MAX: u64 = 16u64 * 1024u64 * 1024u64
+pub const WS_CTRL_BYTES_MAX: u64 = 4096u64
 
 @derive(Copy, Eq, Show)
 pub enum SendStep {
@@ -217,13 +219,16 @@ struct WsState {
     priv rx: std.bytes.Bytes,
     priv out: std.bytes.Bytes,
     priv out_pos: u64,
+    priv out_from: u64,
     priv out_app_len: u64,
     priv ctrl: std.bytes.Bytes,
     priv ctrl_pos: u64,
     priv rng: u64,
     priv peer_closed: bool,
+    priv frag_active: bool,
 }
 
+@overflow(wrap)
 priv fn ws_next_u32(mut w: WsState) -> u32 {
     let x = w.rng
     if x == 0 {
@@ -233,7 +238,7 @@ priv fn ws_next_u32(mut w: WsState) -> u32 {
     x = x ^ (x << 25)
     x = x ^ (x >> 27)
     w.rng = x
-    let v = std.u64.saturating_mul(x, 2685821657736338717u64)
+    let v = x * 2685821657736338717u64
     ((v >> 32) & 0xFFFFFFFFu64).to_u32()
 }
 
@@ -289,6 +294,9 @@ priv fn ws_try_send(mut raw: RawStream, mut w: WsState, tx: std.bytes.Bytes, fro
         }
     }
     if w.out.len() > 0 {
+        assert from <= tx.len()
+        assert w.out_from == from
+        assert w.out_app_len <= tx.len() - from
         match raw_try_send_from(mut raw, w.out, w.out_pos)? {
             .Wrote(n) => {
                 w.out_pos = w.out_pos + n
@@ -312,6 +320,7 @@ priv fn ws_try_send(mut raw: RawStream, mut w: WsState, tx: std.bytes.Bytes, fro
     let m = ws_next_u32(mut w)
     ws_build_frame(m, 2u8, payload, mut w.out)
     w.out_pos = 0
+    w.out_from = from
     w.out_app_len = payload.len
     match raw_try_send_from(mut raw, w.out, 0)? {
         .Wrote(n) => {
@@ -352,8 +361,8 @@ priv fn ws_try_flush(mut raw: RawStream, mut w: WsState) -> FlushStep needs { st
     .Done
 }
 
-priv fn ws_parse_header(rx: std.bytes.Bytes) -> Option<(u64, u8, bool, u64, [u8; 4])> {
-    // Returns (header_len, opcode, masked, payload_len, mask_key) when complete.
+priv fn ws_parse_header(rx: std.bytes.Bytes) -> Option<(u64, u8, bool, bool, u64, [u8; 4])> fails { Error } {
+    // Returns (header_len, opcode, fin, masked, payload_len, mask_key) when complete.
     if rx.len() < 2 {
         return .None
     }
@@ -361,7 +370,6 @@ priv fn ws_parse_header(rx: std.bytes.Bytes) -> Option<(u64, u8, bool, u64, [u8;
     let b1 = rx.byte(1)
     let opcode = b0 & 0x0F
     let fin = (b0 & 0x80) != 0
-    let _ = fin
     let masked = (b1 & 0x80) != 0
     let len7 = (b1 & 0x7F).to_u64()
     let hdr: u64 = 2
@@ -384,19 +392,33 @@ priv fn ws_parse_header(rx: std.bytes.Bytes) -> Option<(u64, u8, bool, u64, [u8;
         }
         v
     }
+    if payload_len > WS_FRAME_BYTES_MAX {
+        fail Error.Protocol("WebSocket frame too large")
+    }
+    assert rx.len() >= hdr
     let mask: [u8; 4] = [0, 0, 0, 0]
     if masked {
-        if rx.len() < hdr + 4 { return .None }
+        if rx.len() - hdr < 4 { return .None }
         mask[0] = rx.byte(hdr)
         mask[1] = rx.byte(hdr + 1)
         mask[2] = rx.byte(hdr + 2)
         mask[3] = rx.byte(hdr + 3)
         hdr = hdr + 4
     }
-    if rx.len() < hdr + payload_len {
+    if rx.len() - hdr < payload_len {
         return .None
     }
-    .Some((hdr, opcode, masked, payload_len, mask))
+    .Some((hdr, opcode, fin, masked, payload_len, mask))
+}
+
+priv fn ws_append_pong(mut w: WsState, payload: [u8]) fails { Error } {
+    assert w.ctrl.len() <= WS_CTRL_BYTES_MAX
+    if payload.len() > WS_CTRL_BYTES_MAX - w.ctrl.len() {
+        fail Error.Protocol("WebSocket control queue too large")
+    }
+    let m = ws_next_u32(mut w)
+    ws_build_frame(m, 10u8, payload, mut w.ctrl)
+    assert w.ctrl.len() <= WS_CTRL_BYTES_MAX
 }
 
 priv fn ws_try_recv(mut raw: RawStream, mut w: WsState, mut dst: std.bytes.Bytes, max_bytes: u64) -> RecvStep needs { std.sys.Net, tls.Tls } fails { Error } {
@@ -409,60 +431,72 @@ priv fn ws_try_recv(mut raw: RawStream, mut w: WsState, mut dst: std.bytes.Bytes
     }
     let _ = max_bytes
     while true {
-        let parsed = ws_parse_header(w.rx)
+        let parsed = ws_parse_header(w.rx)?
         if parsed is .Some(hdr_info) {
-            let (hdr_len, opcode, masked, payload_len, mask) = hdr_info
-            if payload_len > 16 * 1024 * 1024 {
-                fail Error.Protocol("WebSocket frame too large")
+            let (hdr_len, opcode, fin, masked, payload_len, mask) = hdr_info
+            let frame_len = hdr_len + payload_len
+            if opcode == 8 || opcode == 9 || opcode == 10 {
+                if !fin {
+                    fail Error.Protocol("fragmented WebSocket control frame")
+                }
+                if payload_len > 125u64 {
+                    fail Error.Protocol("WebSocket control frame too large")
+                }
             }
             if opcode == 8 {
                 // Close frame.
-                w.rx.consume(hdr_len + payload_len)
+                w.rx.consume(frame_len)
                 w.peer_closed = true
                 return .Eof
             }
             if opcode == 9 {
-                // Ping -> queue a masked Pong with the same payload.
-                let payload = w.rx.view_of()[hdr_len..hdr_len + payload_len]
+                // Ping -> queue a masked Pong with the same payload. Append to
+                // any partially flushed control bytes so a Pong is never cut.
+                let payload = w.rx.view_of()[hdr_len..frame_len]
                 let unmasked = std.bytes.Bytes.with_capacity(payload_len)
                 let i: u64 = 0
                 while i < payload_len {
                     unmasked.push_byte(payload[i] ^ if masked { mask[i & 3] } else { 0u8 })
                     i = i + 1
                 }
-                w.ctrl.clear()
-                let m = ws_next_u32(mut w)
-                ws_build_frame(m, 10u8, unmasked.view_of(), mut w.ctrl)
-                w.ctrl_pos = 0
-                w.rx.consume(hdr_len + payload_len)
+                ws_append_pong(mut w, unmasked.view_of())?
+                w.rx.consume(frame_len)
                 let _ = ws_try_flush(mut raw, mut w)?
                 continue
             }
             if opcode == 10 {
                 // Pong.
-                w.rx.consume(hdr_len + payload_len)
+                w.rx.consume(frame_len)
                 continue
             }
             if opcode == 2 || opcode == 1 || opcode == 0 {
+                if opcode == 0 {
+                    if !w.frag_active {
+                        fail Error.Protocol("unexpected WebSocket continuation frame")
+                    }
+                } else if w.frag_active {
+                    fail Error.Protocol("interleaved WebSocket data frame")
+                }
+                w.frag_active = !fin
                 // Data frame: unmask in place and append to dst.
                 if masked {
-                    let bytes = w.rx.slice_mut(hdr_len, hdr_len + payload_len)
+                    let bytes = w.rx.slice_mut(hdr_len, frame_len)
                     let i: u64 = 0
                     while i < payload_len {
                         bytes[i] = bytes[i] ^ mask[i & 3]
                         i = i + 1
                     }
                 }
-                let payload = w.rx.view_of()[hdr_len..hdr_len + payload_len]
+                let payload = w.rx.view_of()[hdr_len..frame_len]
                 dst.push_bytes(payload)
-                w.rx.consume(hdr_len + payload_len)
+                w.rx.consume(frame_len)
                 if payload_len > 0 {
                     return .Data(payload_len)
                 }
                 continue
             }
             // Ignore unknown opcodes.
-            w.rx.consume(hdr_len + payload_len)
+            w.rx.consume(frame_len)
             continue
         }
         // Need more bytes.
@@ -588,9 +622,12 @@ pub fn Transport.try_send_from(mut t: Transport, tx: std.bytes.Bytes, from: u64)
     match move ws_opt {
         .None => raw_try_send_from(mut t.raw, tx, from)?,
         .Some(w) => {
-            let step = ws_try_send(mut t.raw, mut w, tx, from)?
+            let res: Result<SendStep, Error> = try { ws_try_send(mut t.raw, mut w, tx, from)? }
             t.ws = .Some(w)
-            step
+            match move res {
+                .Ok(step) => step,
+                .Err(e) => fail e,
+            }
         }
     }
 }
@@ -602,9 +639,12 @@ pub fn Transport.try_recv(mut t: Transport, mut dst: std.bytes.Bytes, max_bytes:
         .None => raw_try_recv(mut t.raw, mut dst, max_bytes)?,
         .Some(w) => {
             let w2 = w
-            let step = ws_try_recv(mut t.raw, mut w2, mut dst, max_bytes)?
+            let res: Result<RecvStep, Error> = try { ws_try_recv(mut t.raw, mut w2, mut dst, max_bytes)? }
             t.ws = .Some(w2)
-            step
+            match move res {
+                .Ok(step) => step,
+                .Err(e) => fail e,
+            }
         }
     }
 }
@@ -779,6 +819,7 @@ pub fn Transport.upgrade_tls(
             fail Error.Io(std.text.show(e))
         }
     }
+    defer trans_poll_close(mut poll)
     let reg_res = try {
         std.sys.Poll.register(
             mut poll,
@@ -789,7 +830,6 @@ pub fn Transport.upgrade_tls(
     }
     if reg_res is .Err(err) {
         hs0.close()
-        trans_poll_close(mut poll)
         fail Error.Io(std.text.show(err))
     }
     let events: Vec<std.sys.PollEvent> = []
@@ -797,17 +837,14 @@ pub fn Transport.upgrade_tls(
     loop {
         if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
             hs.close()
-            trans_poll_close(mut poll)
             fail Error.Timeout("TLS handshake timed out")
         }
         let step_res = try { hs.advance()? }
         match move step_res {
             .Err(e) => {
-                trans_poll_close(mut poll)
                 fail Error.Io("TLS handshake failed: ${std.text.show(e)}")
             }
             .Ok(.Open { stream }) => {
-                trans_poll_close(mut poll)
                 raw_put_tls(mut t.raw, move stream)
                 return
             }
@@ -820,12 +857,10 @@ pub fn Transport.upgrade_tls(
                     }
                     .Ok(false) => {
                         next.close()
-                        trans_poll_close(mut poll)
                         fail Error.Timeout("TLS handshake timed out")
                     }
                     .Err(e) => {
                         next.close()
-                        trans_poll_close(mut poll)
                         fail Error.Io(std.text.show(e))
                     }
                 }
@@ -882,6 +917,7 @@ pub fn Transport.upgrade_ws(
         .Ok(p) => p,
         .Err(e) => fail Error.Io(std.text.show(e)),
     }
+    defer trans_poll_close(mut poll)
     let reg_res = try {
         std.sys.Poll.register(
             mut poll,
@@ -891,7 +927,6 @@ pub fn Transport.upgrade_ws(
         )?
     }
     if reg_res is .Err(err) {
-        trans_poll_close(mut poll)
         fail Error.Io(std.text.show(err))
     }
     let events: Vec<std.sys.PollEvent> = []
@@ -906,11 +941,9 @@ pub fn Transport.upgrade_ws(
                 match move w {
                     .Ok(true) => (),
                     .Ok(false) => {
-                        trans_poll_close(mut poll)
                         fail Error.Timeout("WebSocket upgrade timed out")
                     }
                     .Err(e) => {
-                        trans_poll_close(mut poll)
                         fail Error.Io(std.text.show(e))
                     }
                 }
@@ -926,11 +959,9 @@ pub fn Transport.upgrade_ws(
                 match move w {
                     .Ok(true) => (),
                     .Ok(false) => {
-                        trans_poll_close(mut poll)
                         fail Error.Timeout("WebSocket upgrade timed out")
                     }
                     .Err(e) => {
-                        trans_poll_close(mut poll)
                         fail Error.Io(std.text.show(e))
                     }
                 }
@@ -948,7 +979,6 @@ pub fn Transport.upgrade_ws(
             break
         }
         if resp.len() > 65536 {
-            trans_poll_close(mut poll)
             fail Error.Protocol("WebSocket upgrade response headers too large")
         }
         match raw_try_recv(mut t.raw, mut resp, 65536)? {
@@ -959,17 +989,14 @@ pub fn Transport.upgrade_ws(
                 match move w {
                     .Ok(true) => (),
                     .Ok(false) => {
-                        trans_poll_close(mut poll)
                         fail Error.Timeout("WebSocket upgrade timed out")
                     }
                     .Err(e) => {
-                        trans_poll_close(mut poll)
                         fail Error.Io(std.text.show(e))
                     }
                 }
             }
             .Eof => {
-                trans_poll_close(mut poll)
                 fail Error.Closed
             }
         }
@@ -978,13 +1005,11 @@ pub fn Transport.upgrade_ws(
     let end = match end_opt {
         .Some(v) => v,
         .None => {
-            trans_poll_close(mut poll)
             fail Error.Protocol("WebSocket upgrade response incomplete")
         }
     }
     let resp_bytes = resp.view_of()
     if !bytes_starts_with(resp_bytes, b"HTTP/1.1 101") {
-        trans_poll_close(mut poll)
         fail Error.Protocol("WebSocket upgrade rejected")
     }
     let key_guid = std.text.concat(key, WS_GUID)
@@ -994,7 +1019,6 @@ pub fn Transport.upgrade_ws(
     let expected_bytes: [u8] = expected_accept
     let accept_at = std.bytes.find(resp_bytes, 0, end, expected_bytes)
     if accept_at >= end {
-        trans_poll_close(mut poll)
         fail Error.Protocol("WebSocket accept key mismatch")
     }
     // Preserve any frame bytes coalesced after the HTTP headers.
@@ -1006,7 +1030,6 @@ pub fn Transport.upgrade_ws(
     let rng_vec = match try { std.sys.Random.bytes(8)? } {
         .Ok(v) => v,
         .Err(e) => {
-            trans_poll_close(mut poll)
             fail Error.Io("failed to seed WebSocket mask RNG: ${std.text.show(e)}")
         }
     }
@@ -1016,16 +1039,17 @@ pub fn Transport.upgrade_ws(
         rng = (rng << 8) | rng_vec[ri].to_u64()
         ri = ri + 1
     }
-    trans_poll_close(mut poll)
     t.ws = .Some(WsState {
         rx: leftover,
         out: std.bytes.Bytes.with_capacity(1024),
         out_pos: 0,
+        out_from: 0,
         out_app_len: 0,
         ctrl: std.bytes.Bytes.with_capacity(128),
         ctrl_pos: 0,
         rng,
         peer_closed: false,
+        frag_active: false,
     })
 }
 
@@ -1034,9 +1058,12 @@ pub fn Transport.try_flush(mut t: Transport) -> FlushStep needs { std.sys.Net, t
     match move ws_opt {
         .None => raw_try_flush(mut t.raw)?,
         .Some(w2) => {
-            let step = ws_try_flush(mut t.raw, mut w2)?
+            let res: Result<FlushStep, Error> = try { ws_try_flush(mut t.raw, mut w2)? }
             t.ws = .Some(w2)
-            step
+            match move res {
+                .Ok(step) => step,
+                .Err(e) => fail e,
+            }
         }
     }
 }
