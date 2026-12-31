@@ -75,6 +75,20 @@ pub fn JsMessage.ack(
     js_msg_ack_payload(m, mut c, b"+ACK".to_vec(), 0)?
 }
 
+/// Publishes `+ACK` without flushing; callers flush once after a batch.
+pub fn JsMessage.ack_async(
+    m: JsMessage,
+    mut c: Conn,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if m.reply.len() == 0 {
+        fail Error.Js("message has no ack subject")
+    }
+    match try { Conn.publish(mut c, m.reply, b"+ACK")? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
 /// Double-acks (`+ACK` + request/reply confirmation from the server).
 pub fn JsMessage.double_ack(
     m: JsMessage,

@@ -53,6 +53,9 @@ pub struct JsStreamConfig {
     pub num_replicas: u32 = 1,
     pub duplicate_window: i64 = 0,
     pub allow_direct: bool = false,
+    pub allow_rollup_hdrs: bool = false,
+    pub deny_delete: bool = false,
+    pub sealed: bool = false,
 }
 
 pub fn JsStreamConfig.new(name: str, subjects: Vec<str>) -> JsStreamConfig {
@@ -75,11 +78,22 @@ pub fn JsStreamConfig.default_of() -> JsStreamConfig {
         num_replicas: 1,
         duplicate_window: 0,
         allow_direct: false,
+        allow_rollup_hdrs: false,
+        deny_delete: false,
+        sealed: false,
     }
 }
 
 pub fn JsStreamConfig.memory(move c: JsStreamConfig) -> JsStreamConfig {
     JsStreamConfig { storage: "memory".clone(), ..c }
+}
+
+pub fn JsStreamConfig.description_text(move c: JsStreamConfig, text: str) -> JsStreamConfig {
+    JsStreamConfig { description: text.clone(), ..c }
+}
+
+pub fn JsStreamConfig.storage_kind(move c: JsStreamConfig, kind: str) -> JsStreamConfig {
+    JsStreamConfig { storage: kind.clone(), ..c }
 }
 
 pub fn JsStreamConfig.max_msgs(move c: JsStreamConfig, n: i64) -> JsStreamConfig {
@@ -100,6 +114,34 @@ pub fn JsStreamConfig.replicas(move c: JsStreamConfig, n: u32) -> JsStreamConfig
 
 pub fn JsStreamConfig.duplicate_window_ns(move c: JsStreamConfig, ns: i64) -> JsStreamConfig {
     JsStreamConfig { duplicate_window: ns, ..c }
+}
+
+pub fn JsStreamConfig.allow_rollup_flag(move c: JsStreamConfig, enabled: bool) -> JsStreamConfig {
+    JsStreamConfig { allow_rollup_hdrs: enabled, ..c }
+}
+
+pub fn JsStreamConfig.deny_delete_flag(move c: JsStreamConfig, enabled: bool) -> JsStreamConfig {
+    JsStreamConfig { deny_delete: enabled, ..c }
+}
+
+pub fn JsStreamConfig.sealed_flag(move c: JsStreamConfig, enabled: bool) -> JsStreamConfig {
+    JsStreamConfig { sealed: enabled, ..c }
+}
+
+pub fn JsStreamConfig.allow_direct_flag(move c: JsStreamConfig, enabled: bool) -> JsStreamConfig {
+    JsStreamConfig { allow_direct: enabled, ..c }
+}
+
+pub fn JsStreamConfig.discard_kind(move c: JsStreamConfig, kind: str) -> JsStreamConfig {
+    JsStreamConfig { discard: kind.clone(), ..c }
+}
+
+pub fn JsStreamConfig.max_msgs_per_subject_n(move c: JsStreamConfig, n: i64) -> JsStreamConfig {
+    JsStreamConfig { max_msgs_per_subject: n, ..c }
+}
+
+pub fn JsStreamConfig.retention_kind(move c: JsStreamConfig, kind: str) -> JsStreamConfig {
+    JsStreamConfig { retention: kind.clone(), ..c }
 }
 
 @derive(std.Json, Eq, Show)

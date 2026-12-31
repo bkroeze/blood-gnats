@@ -1,0 +1,9 @@
+namespace gnats
+
+test "SHA-256 matches FIPS 180-4 known vectors" {
+    assert std.enc.hex_32(sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: [u8] = b"abc"
+    assert std.enc.hex_32(sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let abcdefgh: [u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert std.enc.hex_32(sha256(abcdefgh)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}

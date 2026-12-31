@@ -1,0 +1,615 @@
+/// Key-Value store over JetStream `KV_<bucket>` streams.
+namespace gnats
+
+pub const KV_OPERATION_HDR: str = "KV-Operation"
+pub const KV_OP_DELETE: str = "DEL"
+pub const KV_OP_PURGE: str = "PURGE"
+pub const KV_MAX_HISTORY: i64 = 64
+
+@derive(Eq, Show)
+pub struct KvConfig {
+    pub bucket: str = "",
+    pub description: str = "",
+    pub history: i64 = 1,
+    pub ttl_ns: i64 = 0,
+    pub max_bytes: i64 = -1,
+    pub storage: str = "file",
+    pub replicas: u32 = 1,
+}
+
+pub fn KvConfig.new(bucket: str) -> KvConfig {
+    KvConfig { bucket: bucket.clone(), ..KvConfig.default_of() }
+}
+
+pub fn KvConfig.default_of() -> KvConfig {
+    KvConfig { bucket: "", description: "", history: 1, ttl_ns: 0, max_bytes: -1, storage: "file", replicas: 1 }
+}
+
+pub fn KvConfig.description_text(move c: KvConfig, text: str) -> KvConfig {
+    KvConfig { description: text.clone(), ..c }
+}
+
+pub fn KvConfig.history_count(move c: KvConfig, n: i64) -> KvConfig {
+    KvConfig { history: n, ..c }
+}
+
+pub fn KvConfig.ttl(move c: KvConfig, ttl_ns: i64) -> KvConfig {
+    KvConfig { ttl_ns, ..c }
+}
+
+pub fn KvConfig.max_bytes_count(move c: KvConfig, n: i64) -> KvConfig {
+    KvConfig { max_bytes: n, ..c }
+}
+
+pub fn KvConfig.storage_kind(move c: KvConfig, kind: str) -> KvConfig {
+    KvConfig { storage: kind.clone(), ..c }
+}
+
+pub fn KvConfig.replicas_count(move c: KvConfig, n: u32) -> KvConfig {
+    KvConfig { replicas: n, ..c }
+}
+
+pub struct KvBucket {
+    pub name: str,
+    pub stream: str,
+    pub prefix: str,
+    pub history: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KvStatus {
+    pub bucket: str = "",
+    pub description: str = "",
+    pub history: i64 = 0,
+    pub ttl_ns: i64 = 0,
+    pub max_bytes: i64 = 0,
+    pub storage: str = "",
+    pub replicas: u32 = 0,
+    pub messages: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+pub struct KvEntry {
+    pub key: str,
+    pub value: Vec<u8>,
+    pub revision: u64,
+    pub operation: str,
+    pub created_ns: u64,
+}
+
+pub fn KvEntry.is_deleted(e: KvEntry) -> bool {
+    e.operation.len() > 0
+}
+
+pub linear struct KvWatcher {
+    priv push: JsPushConsumer,
+    pub bucket: str,
+    pub prefix: str,
+}
+
+priv fn kv_is_bucket_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+}
+
+priv fn kv_valid_bucket(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if !kv_is_bucket_byte(b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn kv_is_key_byte(c: u8) -> bool {
+    kv_is_bucket_byte(c) || c == 47 || c == 61 || c == 46 || c == 42
+}
+
+pub fn kv_valid_key(key: str) -> bool {
+    let b: [u8] = key
+    if b.len() == 0 || b[0] == 46 || b[b.len() - 1] == 46 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 42 {
+            return false
+        }
+        if !kv_is_key_byte(c) {
+            return false
+        }
+        if c == 46 && i > 0 && b[i - 1] == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn kv_valid_search(pattern: str) -> bool {
+    let b: [u8] = pattern
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 42 {
+            if i + 1 != b.len() {
+                return false
+            }
+        } else if c == 62 {
+            if i + 1 != b.len() {
+                return false
+            }
+        } else if c == 32 || c == 9 || c == 13 || c == 10 {
+            return false
+        } else if !kv_is_bucket_byte(c) && c != 47 && c != 61 && c != 46 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn kv_stream_name(bucket: str) -> str {
+    "KV_${bucket}"
+}
+
+priv fn kv_prefix_of(bucket: str) -> str {
+    "$$KV.${bucket}."
+}
+
+priv fn kv_parse_key(bucket: str, subject: str) -> str fails { Error } {
+    let prefix = kv_prefix_of(bucket)
+    if subject.len() <= prefix.len() || !subject.starts_with(prefix) {
+        fail Error.Js("JetStream KV subject does not belong to bucket ${bucket}")
+    }
+    let key = subject[prefix.len()..subject.len()].clone()
+    if !kv_valid_key(key) {
+        fail Error.Js("invalid JetStream KV key in subject: ${key}")
+    }
+    key
+}
+
+priv fn kv_stream_config(cfg: KvConfig) -> JsStreamConfig fails { Error } {
+    if !kv_valid_bucket(cfg.bucket) {
+        fail Error.Config("invalid KV bucket name: ${cfg.bucket}")
+    }
+    if cfg.history < 0 || cfg.history > KV_MAX_HISTORY {
+        fail Error.Config("KV history must be between 0 and ${KV_MAX_HISTORY}")
+    }
+    let history = if cfg.history == 0 { 1 } else { cfg.history }
+    let ttl = if cfg.ttl_ns > 0 { cfg.ttl_ns } else { 0 }
+    let dup_ns: i64 = 120_000_000_000
+    let dup = if ttl > 0 && ttl < dup_ns { ttl } else { dup_ns }
+    let max_bytes = if cfg.max_bytes == 0 { -1 } else { cfg.max_bytes }
+    JsStreamConfig {
+        name: kv_stream_name(cfg.bucket),
+        description: cfg.description.clone(),
+        subjects: ["${kv_prefix_of(cfg.bucket)}>"],
+        retention: "limits".clone(),
+        max_consumers: -1,
+        max_msgs: -1,
+        max_bytes,
+        discard: "new".clone(),
+        max_age: ttl,
+        max_msgs_per_subject: history,
+        storage: cfg.storage.clone(),
+        num_replicas: if cfg.replicas == 0 { 1 } else { cfg.replicas },
+        duplicate_window: dup,
+        allow_direct: true,
+        allow_rollup_hdrs: true,
+        deny_delete: true,
+        sealed: false,
+    }
+}
+
+pub fn kv_bucket_create(
+    mut c: Conn,
+    cfg: KvConfig,
+    timeout_ms: u64,
+ ) -> KvBucket needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let scfg = kv_stream_config(cfg)?
+    let _ = js_stream_create(mut c, scfg, timeout_ms)?
+    KvBucket {
+        name: cfg.bucket.clone(),
+        stream: kv_stream_name(cfg.bucket),
+        prefix: kv_prefix_of(cfg.bucket),
+        history: if cfg.history == 0 { 1 } else { cfg.history },
+    }
+}
+
+pub fn kv_bucket_bind(
+    mut c: Conn,
+    bucket: str,
+    timeout_ms: u64,
+) -> KvBucket needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_bucket(bucket) {
+        fail Error.Config("invalid KV bucket name: ${bucket}")
+    }
+    let stream = kv_stream_name(bucket)
+    let info = js_stream_info(mut c, stream.clone(), timeout_ms)?
+    if info.config.max_msgs_per_subject < 1 {
+        fail Error.Js("stream ${stream} is not a valid KV bucket (max_msgs_per_subject < 1)")
+    }
+    KvBucket {
+        name: bucket.clone(),
+        stream,
+        prefix: kv_prefix_of(bucket),
+        history: info.config.max_msgs_per_subject,
+    }
+}
+
+pub fn kv_bucket_delete(
+    mut c: Conn,
+    bucket: str,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_bucket(bucket) {
+        fail Error.Config("invalid KV bucket name: ${bucket}")
+    }
+    js_stream_delete(mut c, kv_stream_name(bucket), timeout_ms)?
+}
+
+pub fn kv_bucket_status(
+    mut c: Conn,
+    bucket: str,
+    timeout_ms: u64,
+) -> KvStatus needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_bucket(bucket) {
+        fail Error.Config("invalid KV bucket name: ${bucket}")
+    }
+    let info = js_stream_info(mut c, kv_stream_name(bucket), timeout_ms)?
+    KvStatus {
+        bucket: bucket.clone(),
+        description: info.config.description.clone(),
+        history: info.config.max_msgs_per_subject,
+        ttl_ns: info.config.max_age,
+        max_bytes: info.config.max_bytes,
+        storage: info.config.storage.clone(),
+        replicas: info.config.num_replicas,
+        messages: info.state.messages,
+        bytes: info.state.bytes,
+    }
+}
+
+pub fn kv_bucket_delete_object(
+    mut c: Conn,
+    bucket: str,
+    timeout_ms: u64,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    kv_bucket_delete(mut c, bucket, timeout_ms)?
+}
+
+pub fn kv_bucket_names(
+    mut c: Conn,
+    timeout_ms: u64,
+) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let names = js_stream_names(mut c, timeout_ms)?
+    let out: Vec<str> = []
+    for n in names {
+        if n.starts_with("KV_") {
+            out.push(n[3..n.len()].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn kv_entry_from_stored(bucket: str, stored: JsStoredMsg) -> KvEntry fails { Error } {
+    let key = kv_parse_key(bucket, stored.subject)?
+    let op = match stored.headers.get(KV_OPERATION_HDR) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    KvEntry { key, value: stored.payload.clone(), revision: stored.seq, operation: op, created_ns: 0 }
+}
+
+priv fn kv_entry_from_js(b: KvBucket, m: JsMessage) -> KvEntry fails { Error } {
+    let key = kv_parse_key(b.name, m.subject)?
+    let op = match m.headers.get(KV_OPERATION_HDR) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    KvEntry { key, value: m.payload.clone(), revision: m.stream_seq, operation: op, created_ns: m.timestamp_ns }
+}
+
+pub fn KvBucket.get(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    timeout_ms: u64,
+) -> Option<KvEntry> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    let subject = "${b.prefix}${key}"
+    let res: Result<JsStoredMsg, Error> = try { js_stream_get_last_msg(mut c, b.stream.clone(), subject, timeout_ms)? }
+    match move res {
+        .Ok(stored) => {
+            let e = kv_entry_from_stored(b.name, stored)?
+            if e.operation.len() > 0 {
+                return .None
+            }
+            .Some(e)
+        }
+        .Err(Error.Js(m)) => {
+            if m.contains("not found") || m.contains("404") || m.contains("no message") {
+                return .None
+            }
+            fail Error.Js(m)
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn KvBucket.get_revision(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    revision: u64,
+    timeout_ms: u64,
+) -> Option<KvEntry> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    if revision == 0 {
+        return KvBucket.get(mut c, b, key, timeout_ms)?
+    }
+    let res: Result<JsStoredMsg, Error> = try { js_stream_get_msg(mut c, b.stream.clone(), revision, timeout_ms)? }
+    match move res {
+        .Ok(stored) => {
+            let e = kv_entry_from_stored(b.name, stored)?
+            if e.key != key {
+                return .None
+            }
+            .Some(e)
+        }
+        .Err(Error.Js(m)) => {
+            if m.contains("not found") || m.contains("404") || m.contains("no message") {
+                return .None
+            }
+            fail Error.Js(m)
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn KvBucket.put(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    value: [u8],
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    let subject = "${b.prefix}${key}"
+    let ack = js_publish(mut c, subject, value, Headers.new(), timeout_ms)?
+    ack.seq
+}
+
+pub fn KvBucket.create(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    value: [u8],
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    let subject = "${b.prefix}${key}"
+    let headers = Headers.new()
+    headers.set(JS_EXPECTED_LAST_SUBJ_SEQ_HDR, "0")
+    let first: Result<JsPubAck, Error> = try { js_publish(mut c, subject.clone(), value, headers, timeout_ms)? }
+    match move first {
+        .Ok(ack) => return ack.seq,
+        .Err(e) => {
+            // A tombstoned key still has a last subject sequence; recreating it uses that revision.
+            let last: Result<JsStoredMsg, Error> = try { js_stream_get_last_msg(mut c, b.stream.clone(), subject.clone(), timeout_ms)? }
+            match move last {
+                .Ok(stored) => {
+                    let ent = kv_entry_from_stored(b.name, stored)?
+                    if ent.operation.len() == 0 {
+                        fail e
+                    }
+                    let h2 = Headers.new()
+                    h2.set(JS_EXPECTED_LAST_SUBJ_SEQ_HDR, "${ent.revision}")
+                    let ack = js_publish(mut c, subject, value, h2, timeout_ms)?
+                    return ack.seq
+                }
+                .Err(_) => fail e,
+            }
+        }
+    }
+}
+
+pub fn KvBucket.update(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    value: [u8],
+    revision: u64,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    let subject = "${b.prefix}${key}"
+    let headers = Headers.new()
+    headers.set(JS_EXPECTED_LAST_SUBJ_SEQ_HDR, "${revision}")
+    let ack = js_publish(mut c, subject, value, headers, timeout_ms)?
+    ack.seq
+}
+
+priv fn kv_delete_impl(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    purge: bool,
+    revision: u64,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    let subject = "${b.prefix}${key}"
+    let headers = Headers.new()
+    if purge {
+        headers.set(KV_OPERATION_HDR, KV_OP_PURGE)
+        headers.set(JS_MSG_ROLLUP_HDR, "sub")
+    } else {
+        headers.set(KV_OPERATION_HDR, KV_OP_DELETE)
+    }
+    if revision > 0 {
+        headers.set(JS_EXPECTED_LAST_SUBJ_SEQ_HDR, "${revision}")
+    }
+    let ack = js_publish(mut c, subject, [], headers, timeout_ms)?
+    ack.seq
+}
+
+pub fn KvBucket.delete(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    kv_delete_impl(mut c, b, key, false, 0, timeout_ms)?
+}
+
+pub fn KvBucket.purge(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    kv_delete_impl(mut c, b, key, true, 0, timeout_ms)?
+}
+
+priv fn kv_pull_entries(
+    mut c: Conn,
+    b: KvBucket,
+    filter: str,
+    timeout_ms: u64,
+) -> Vec<KvEntry> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let inbox = Conn.next_inbox(mut c)?
+    let name = std.text.replace(inbox, ".", "_")
+    let cfg = JsConsumerConfig.ephemeral(name.clone()).filter(filter).ack_policy_kind("none")
+    let _ = js_consumer_create(mut c, b.stream.clone(), cfg, timeout_ms)?
+    let out: Vec<KvEntry> = []
+    let r: Result<(), Error> = try {
+        let got_any = true
+        while got_any {
+            let msgs = js_pull_fetch(mut c, b.stream.clone(), name.clone(), 256, 300, timeout_ms)?
+            if msgs.len() == 0 {
+                break
+            }
+            for m in msgs {
+                if m.status_code != 0 {
+                    continue
+                }
+                out.push(kv_entry_from_js(b, m)?)
+            }
+        }
+        ()
+    }
+    let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream.clone(), name, timeout_ms)? }
+    match move del_res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match r {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn KvBucket.history(
+    mut c: Conn,
+    b: KvBucket,
+    key: str,
+    timeout_ms: u64,
+) -> Vec<KvEntry> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_key(key) {
+        fail Error.Config("invalid KV key: ${key}")
+    }
+    kv_pull_entries(mut c, b, "${b.prefix}${key}", timeout_ms)?
+}
+
+pub fn KvBucket.keys(
+    mut c: Conn,
+    b: KvBucket,
+    timeout_ms: u64,
+) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let entries = kv_pull_entries(mut c, b, "${b.prefix}>", timeout_ms)?
+    let state = std.Map.new<str, str>()
+    for e in entries {
+        state.put(e.key.clone(), e.operation.clone())
+    }
+    let out: Vec<str> = []
+    for k in state.keys() {
+        let op = state.get(k.clone()) ?? ""
+        if op.len() == 0 {
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn KvBucket.watch(
+    mut c: Conn,
+    b: KvBucket,
+    pattern: str,
+    timeout_ms: u64,
+) -> KvWatcher needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !kv_valid_search(pattern) {
+        fail Error.Config("invalid KV watch pattern: ${pattern}")
+    }
+    let inbox = Conn.next_inbox(mut c)?
+    let name = std.text.replace(inbox, ".", "_")
+    let deliver = "${inbox}.deliver"
+    let cfg = JsConsumerConfig {
+        name: name.clone(),
+        durable_name: "",
+        deliver_policy: "last_per_subject".clone(),
+        ack_policy: "none".clone(),
+        filter_subject: "${b.prefix}${pattern}",
+        deliver_subject: deliver,
+        ..JsConsumerConfig.default_of()
+    }
+    let push = js_push_subscribe(mut c, b.stream.clone(), cfg, timeout_ms)?
+    KvWatcher { push, bucket: b.name.clone(), prefix: b.prefix.clone() }
+}
+
+pub fn KvBucket.watch_all(
+    mut c: Conn,
+    b: KvBucket,
+    timeout_ms: u64,
+) -> KvWatcher needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    KvBucket.watch(mut c, b, ">", timeout_ms)?
+}
+
+pub fn KvWatcher.next(
+    mut w: KvWatcher,
+    mut c: Conn,
+    timeout_ms: u64,
+) -> KvEntry needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let m = JsPushConsumer.next(mut w.push, mut c, timeout_ms)?
+    let b = KvBucket { name: w.bucket.clone(), stream: kv_stream_name(w.bucket), prefix: w.prefix.clone(), history: 1 }
+    kv_entry_from_js(b, m)?
+}
+
+pub fn KvWatcher.close(move w: KvWatcher) {
+    let KvWatcher { push, .. } = move w
+    JsPushConsumer.close(move push)
+}

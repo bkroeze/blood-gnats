@@ -1,6 +1,10 @@
 /// Request/reply over the `_INBOX.<nuid>.*` multiplexed inbox.
 namespace gnats
 
+pub fn Conn.next_inbox(mut c: Conn) -> str fails { Error } {
+    conn_next_inbox(mut c)?
+}
+
 priv fn conn_next_inbox(mut c: Conn) -> str fails { Error } {
     c.inbox_seq = c.inbox_seq + 1
     let out = std.bytes.Bytes.with_capacity(c.inbox_prefix.len() + 24)

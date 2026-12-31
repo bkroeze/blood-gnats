@@ -1,0 +1,190 @@
+namespace gnats
+
+priv fn kv_test_pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn kv_test_start_server(store_dir: str) -> (u16, std.sys.IoChild) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let port = kv_test_pick_port()?
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64()), "-js", "-sd", store_dir.clone()]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 8_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return (port, child)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(25)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-kv")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = kv_test_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect("nats://127.0.0.1:${port}", Options.default())?
+        defer Conn.close(move c)
+
+        let cfg = KvConfig.new("TESTKV").history_count(4).max_bytes_count(1048576).storage_kind("memory")
+        let b = kv_bucket_create(mut c, cfg, 3000)?
+        assert b.name == "TESTKV"
+        assert b.stream == "KV_TESTKV"
+        assert b.history == 4
+
+        let bound = kv_bucket_bind(mut c, "TESTKV", 3000)?
+        assert bound.prefix == b.prefix
+        assert bound.history == 4
+
+        let v1: [u8] = b"one"
+        let r1 = KvBucket.put(mut c, b, "alpha", v1, 3000)?
+        assert r1 >= 1
+        match KvBucket.get(mut c, b, "alpha", 3000)? {
+            .Some(e) => {
+                assert e.key == "alpha"
+                assert e.value == b"one"
+                assert e.revision == r1
+                assert !e.is_deleted()
+            }
+            .None => assert false,
+        }
+
+        let r2 = KvBucket.create(mut c, b, "beta", b"two", 3000)?
+        assert r2 > r1
+        let c_res = try { KvBucket.create(mut c, b, "beta", b"dup", 3000)? }
+        match c_res {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+
+        let v2: [u8] = b"one-updated"
+        let r3 = KvBucket.update(mut c, b, "alpha", v2, r1, 3000)?
+        assert r3 > r2
+        match KvBucket.get(mut c, b, "alpha", 3000)? {
+            .Some(e) => {
+                assert e.value == b"one-updated"
+                assert e.revision == r3
+            }
+            .None => assert false,
+        }
+        let stale = try { KvBucket.update(mut c, b, "alpha", b"stale", r1, 3000)? }
+        match stale {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+
+        let hist = KvBucket.history(mut c, b, "alpha", 3000)?
+        assert hist.len() == 2
+        assert hist[0].value == b"one"
+        assert hist[0].revision == r1
+        assert hist[1].value == b"one-updated"
+        assert hist[1].revision == r3
+
+        // Watch initial state + live update.
+        let w = KvBucket.watch_all(mut c, b, 3000)?
+        let saw_initial: Vec<str> = []
+        let watch_res: Result<(), Error> = try {
+            let attempts: u64 = 0
+            while attempts < 8 && saw_initial.len() < 2 {
+                let nres: Result<KvEntry, Error> = try { KvWatcher.next(mut w, mut c, 400)? }
+                match move nres {
+                    .Ok(e) => {
+                        if !e.is_deleted() && !saw_initial.contains(e.key) {
+                            saw_initial.push(e.key.clone())
+                        }
+                    }
+                    .Err(Error.Timeout(_)) => (),
+                    .Err(err) => fail err,
+                }
+                attempts = attempts + 1
+            }
+            let live: [u8] = b"live"
+            let _ = KvBucket.put(mut c, b, "gamma", live, 3000)?
+            let tries: u64 = 0
+            let saw_gamma = false
+            while tries < 8 && !saw_gamma {
+                let nres: Result<KvEntry, Error> = try { KvWatcher.next(mut w, mut c, 400)? }
+                match move nres {
+                    .Ok(e) => {
+                        if e.key == "gamma" && e.value == b"live" {
+                            saw_gamma = true
+                        }
+                    }
+                    .Err(Error.Timeout(_)) => (),
+                    .Err(err) => fail err,
+                }
+                tries = tries + 1
+            }
+            assert saw_gamma
+            ()
+        }
+        KvWatcher.close(move w)
+        match watch_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        assert saw_initial.len() >= 2
+
+        let drev = KvBucket.delete(mut c, b, "alpha", 3000)?
+        assert drev > r3
+        assert KvBucket.get(mut c, b, "alpha", 3000)? is .None
+        let hist_del = KvBucket.history(mut c, b, "alpha", 3000)?
+        assert hist_del.len() == 3
+        assert hist_del[2].operation == "DEL"
+        let keys1 = KvBucket.keys(mut c, b, 3000)?
+        assert keys1.contains("beta")
+        assert keys1.contains("gamma")
+        assert !keys1.contains("alpha")
+
+        let recreated = KvBucket.create(mut c, b, "alpha", b"reborn", 3000)?
+        assert recreated > drev
+        match KvBucket.get(mut c, b, "alpha", 3000)? {
+            .Some(e) => assert e.value == b"reborn",
+            .None => assert false,
+        }
+
+        let prev = KvBucket.get(mut c, b, "alpha", 3000)?
+        let rev = match prev {
+            .Some(e) => e.revision,
+            .None => 0,
+        }
+        let _ = KvBucket.purge(mut c, b, "alpha", 3000)?
+        assert KvBucket.get(mut c, b, "alpha", 3000)? is .None
+        let hist_purge = KvBucket.history(mut c, b, "alpha", 3000)?
+        assert hist_purge.len() == 1
+        assert hist_purge[0].operation == "PURGE"
+
+        let st = kv_bucket_status(mut c, "TESTKV", 3000)?
+        assert st.bucket == "TESTKV"
+        assert st.history == 4
+        assert st.max_bytes == 1048576
+        assert st.storage == "memory"
+
+        let names = kv_bucket_names(mut c, 3000)?
+        assert names.contains("TESTKV")
+
+        kv_bucket_delete(mut c, "TESTKV", 3000)?
+        let gone = try { kv_bucket_bind(mut c, "TESTKV", 3000)? }
+        match gone {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}

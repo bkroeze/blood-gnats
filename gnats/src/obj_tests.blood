@@ -1,0 +1,178 @@
+namespace gnats
+
+priv fn obj_test_pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn obj_test_start_server(store_dir: str) -> (u16, std.sys.IoChild) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let port = obj_test_pick_port()?
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64()), "-js", "-sd", store_dir.clone()]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 8_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return (port, child)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(25)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+priv fn obj_test_pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(((i * 31 + 7) % 251).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+test "Object Store bucket, chunked put/get, digest, list, delete, seal, watch" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-obj")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = obj_test_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect("nats://127.0.0.1:${port}", Options.default())?
+        defer Conn.close(move c)
+
+        let cfg = ObjConfig.new("OBJTEST").description_text("objects").max_bytes_count(4194304).storage_kind("memory")
+        let b = obj_bucket_create(mut c, cfg, 3000)?
+        assert b.name == "OBJTEST"
+        assert b.stream == "OBJ_OBJTEST"
+        let bound = obj_bucket_bind(mut c, "OBJTEST", 3000)?
+        assert bound.chunk_prefix == b.chunk_prefix
+
+        let data = obj_test_pattern(300)
+        let info = obj_put_bytes(mut c, b, "blob/one", "first blob", data.view_of(), 64, 3000)?
+        assert info.name == "blob/one"
+        assert info.description == "first blob"
+        assert info.bucket == "OBJTEST"
+        assert info.size == 300
+        assert info.chunks == 5
+        assert info.digest.starts_with("SHA-256=")
+        assert !info.deleted
+        assert info.nuid.len() > 0
+
+        let got = obj_get_bytes(mut c, b, "blob/one", 3000)?
+        assert got.len() == 300
+        assert got == data
+
+        let info2 = obj_info(mut c, b, "blob/one", 3000)?
+        assert info2.nuid == info.nuid
+        assert info2.size == 300
+
+        // Overwrite object with a different payload; old chunks are purged.
+        let data2 = obj_test_pattern(130)
+        let info3 = obj_put(mut c, b, "blob/one", data2.view_of(), 3000)?
+        assert info3.nuid != info.nuid
+        assert info3.size == 130
+        let got2 = obj_get_bytes(mut c, b, "blob/one", 3000)?
+        assert got2 == data2
+
+        let small: [u8] = b"tiny"
+        let _ = obj_put(mut c, b, "tiny", small, 3000)?
+        let empty: [u8] = []
+        let e_info = obj_put(mut c, b, "empty", empty, 3000)?
+        assert e_info.size == 0
+        assert e_info.chunks == 0
+        assert obj_get_bytes(mut c, b, "empty", 3000)?.len() == 0
+
+        let list1 = obj_list(mut c, b, 3000)?
+        assert list1.len() == 3
+
+        // Watch initial metadata and a live update.
+        let w = obj_watch(mut c, b, 3000)?
+        let seen: Vec<str> = []
+        let watch_res: Result<(), Error> = try {
+            let tries: u64 = 0
+            while tries < 12 && seen.len() < 3 {
+                let nres: Result<ObjInfo, Error> = try { ObjWatcher.next(mut w, mut c, b, 400)? }
+                match move nres {
+                    .Ok(oi) => {
+                        if !seen.contains(oi.name) {
+                            seen.push(oi.name.clone())
+                        }
+                    }
+                    .Err(Error.Timeout(_)) => (),
+                    .Err(err) => fail err,
+                }
+                tries = tries + 1
+            }
+            assert seen.len() >= 3
+            let live: [u8] = b"live-tiny"
+            let _ = obj_put(mut c, b, "live", live, 3000)?
+            let tries2: u64 = 0
+            let saw_live = false
+            while tries2 < 12 && !saw_live {
+                let nres: Result<ObjInfo, Error> = try { ObjWatcher.next(mut w, mut c, b, 400)? }
+                match move nres {
+                    .Ok(oi) => {
+                        if oi.name == "live" && oi.size == 9 {
+                            saw_live = true
+                        }
+                    }
+                    .Err(Error.Timeout(_)) => (),
+                    .Err(err) => fail err,
+                }
+                tries2 = tries2 + 1
+            }
+            assert saw_live
+            ()
+        }
+        ObjWatcher.close(move w)
+        match watch_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        obj_delete(mut c, b, "blob/one", 3000)?
+        match try { obj_get_bytes(mut c, b, "blob/one", 3000)? } {
+            .Ok(_) => assert false,
+            .Err(Error.NotFound(_)) => (),
+            .Err(e) => fail e,
+        }
+        let del_info = obj_info(mut c, b, "blob/one", 3000)?
+        assert del_info.deleted
+        let list2 = obj_list(mut c, b, 3000)?
+        assert list2.len() == 3
+        let list_all = obj_list_all(mut c, b, 3000)?
+        assert list_all.len() == 4
+
+        let status1 = obj_bucket_status(mut c, "OBJTEST", 3000)?
+        assert status1.bucket == "OBJTEST"
+        assert status1.description == "objects"
+        assert status1.storage == "memory"
+        assert !status1.sealed
+
+        let names = obj_bucket_names(mut c, 3000)?
+        assert names.contains("OBJTEST")
+
+        obj_seal(mut c, b, 3000)?
+        let status2 = obj_bucket_status(mut c, "OBJTEST", 3000)?
+        assert status2.sealed
+
+        obj_bucket_delete(mut c, "OBJTEST", 3000)?
+        match try { obj_bucket_bind(mut c, "OBJTEST", 3000)? } {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}

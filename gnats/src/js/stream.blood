@@ -88,6 +88,25 @@ pub fn js_stream_purge(
     resp.purged
 }
 
+pub fn js_stream_purge_filter(
+    mut c: Conn,
+    stream: str,
+    filter: str,
+    timeout_ms: u64,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = build_js_api_subject(["STREAM", "PURGE", stream.clone()])
+    let req = JsStreamPurgeRequest { seq: 0, filter: filter.clone(), keep: 0 }
+    let body = js_api_request(mut c, subject, std.json.encode(req), timeout_ms)?
+    let resp = match try { std.json.decode<JsStreamPurgeResponse>(body)? } {
+        .Ok(r) => r,
+        .Err(e) => fail Error.Js("invalid JetStream stream purge response: ${std.text.show(e)}"),
+    }
+    if resp.error is .Some(ae) {
+        fail Error.Js(JsApiError.message(ae))
+    }
+    resp.purged
+}
+
 pub fn js_stream_list(
     mut c: Conn,
     timeout_ms: u64,
