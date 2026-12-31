@@ -35,7 +35,7 @@ pub enum ParseError {
 
 /// A parsed server frame. All offsets are absolute positions in the buffer passed to
 /// `parse_frame`; unused spans are empty (`from == to`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Frame {
     pub kind: FrameKind,
     pub line_end: u64,
@@ -53,7 +53,7 @@ pub struct Frame {
     pub has_headers: bool,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ParseResult {
     Frame(Frame),
     NeedMore,

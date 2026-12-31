@@ -129,11 +129,11 @@ priv fn obj_stream_config(cfg: ObjConfig) -> JsStreamConfig fails { Error } {
         name: obj_stream_name(cfg.bucket),
         description: cfg.description.clone(),
         subjects: ["${obj_chunk_prefix(cfg.bucket)}>", "${obj_meta_prefix(cfg.bucket)}>"],
-        retention: "limits".clone(),
+        retention: "limits",
         max_consumers: -1,
         max_msgs: -1,
         max_bytes,
-        discard: "new".clone(),
+        discard: "new",
         max_age: ttl,
         max_msgs_per_subject: -1,
         storage: cfg.storage.clone(),
@@ -170,7 +170,7 @@ pub fn obj_bucket_bind(
         fail Error.Config("invalid object store bucket name: ${bucket}")
     }
     let stream = obj_stream_name(bucket)
-    let info = js_stream_info(mut c, stream.clone(), timeout_ms)?
+    let info = js_stream_info(mut c, stream, timeout_ms)?
     let cp = obj_chunk_prefix(bucket)
     let mp = obj_meta_prefix(bucket)
     let found_chunk = false
@@ -247,7 +247,7 @@ pub fn obj_info(
         fail Error.Config("object name is required")
     }
     let subject = obj_meta_subject(b.name, name)
-    let res: Result<JsStoredMsg, Error> = try { js_stream_get_last_msg(mut c, b.stream.clone(), subject, timeout_ms)? }
+    let res: Result<JsStoredMsg, Error> = try { js_stream_get_last_msg(mut c, b.stream, subject, timeout_ms)? }
     match move res {
         .Ok(stored) => {
             let body = std.text.from_utf8_lossy(stored.payload.view_of())
@@ -306,7 +306,7 @@ pub fn obj_put_bytes(
     let off: u64 = 0
     while off < n {
         let take = if off + cs > n { n - off } else { cs }
-        let _ = js_publish(mut c, chunk_subj.clone(), data[off..off + take], Headers.new(), timeout_ms)?
+        let _ = js_publish(mut c, chunk_subj, data[off..off + take], Headers.new(), timeout_ms)?
         off = off + take
     }
     let digest = "${OBJ_DIGEST_PREFIX}${std.enc.base64_str(sha256(data), std.enc.Base64.Url)}"
@@ -326,9 +326,9 @@ pub fn obj_put_bytes(
     let headers = Headers.new()
     headers.set(JS_MSG_ROLLUP_HDR, "sub")
     let meta_bytes: [u8] = std.json.encode(info.clone())
-    let _ = js_publish(mut c, meta_subj.clone(), meta_bytes, headers.clone(), timeout_ms)?
+    let _ = js_publish(mut c, meta_subj, meta_bytes, headers, timeout_ms)?
     if !old_deleted && old_nuid != nuid {
-        let _ = js_stream_purge_filter(mut c, b.stream.clone(), "${b.chunk_prefix}${old_nuid}", timeout_ms)?
+        let _ = js_stream_purge_filter(mut c, b.stream, "${b.chunk_prefix}${old_nuid}", timeout_ms)?
     }
     info
 }
@@ -358,12 +358,12 @@ pub fn obj_get_bytes(
         let filter = "${b.chunk_prefix}${info.nuid}"
         let inbox = Conn.next_inbox(mut c)?
         let cname = std.text.replace(inbox, ".", "_")
-        let cfg = JsConsumerConfig.ephemeral(cname.clone()).filter(filter).ack_policy_kind("none")
-        let _ = js_consumer_create(mut c, b.stream.clone(), cfg, timeout_ms)?
+        let cfg = JsConsumerConfig.ephemeral(cname).filter(filter).ack_policy_kind("none")
+        let _ = js_consumer_create(mut c, b.stream, cfg, timeout_ms)?
         let r: Result<(), Error> = try {
             let remaining = info.chunks.to_u64()
             while remaining > 0 {
-                let msgs = js_pull_fetch(mut c, b.stream.clone(), cname.clone(), remaining, timeout_ms, timeout_ms)?
+                let msgs = js_pull_fetch(mut c, b.stream, cname, remaining, timeout_ms, timeout_ms)?
                 if msgs.len() == 0 {
                     break
                 }
@@ -377,7 +377,7 @@ pub fn obj_get_bytes(
             }
             ()
         }
-        let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream.clone(), cname, timeout_ms)? }
+        let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream, cname, timeout_ms)? }
         match move del_res {
             .Ok(_) => (),
             .Err(_) => (),
@@ -423,7 +423,7 @@ pub fn obj_delete(
     headers.set(JS_MSG_ROLLUP_HDR, "sub")
     let marker_bytes: [u8] = std.json.encode(marker)
     let _ = js_publish(mut c, meta_subj, marker_bytes, headers, timeout_ms)?
-    let _ = js_stream_purge_filter(mut c, b.stream.clone(), "${b.chunk_prefix}${info.nuid}", timeout_ms)?
+    let _ = js_stream_purge_filter(mut c, b.stream, "${b.chunk_prefix}${info.nuid}", timeout_ms)?
 }
 
 pub fn obj_seal(
@@ -431,7 +431,7 @@ pub fn obj_seal(
     b: ObjBucket,
     timeout_ms: u64,
 ) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let info = js_stream_info(mut c, b.stream.clone(), timeout_ms)?
+    let info = js_stream_info(mut c, b.stream, timeout_ms)?
     let cfg = JsStreamConfig { sealed: true, ..info.config.clone() }
     let _ = js_stream_update(mut c, cfg, timeout_ms)?
 }
@@ -443,13 +443,13 @@ priv fn obj_collect_meta(
 ) -> Vec<ObjInfo> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let inbox = Conn.next_inbox(mut c)?
     let name = std.text.replace(inbox, ".", "_")
-    let cfg = JsConsumerConfig.ephemeral(name.clone()).filter("${b.meta_prefix}>").ack_policy_kind("none")
-    let _ = js_consumer_create(mut c, b.stream.clone(), cfg, timeout_ms)?
+    let cfg = JsConsumerConfig.ephemeral(name).filter("${b.meta_prefix}>").ack_policy_kind("none")
+    let _ = js_consumer_create(mut c, b.stream, cfg, timeout_ms)?
     let out: Vec<ObjInfo> = []
     let r: Result<(), Error> = try {
         let got = true
         while got {
-            let msgs = js_pull_fetch(mut c, b.stream.clone(), name.clone(), 256, 300, timeout_ms)?
+            let msgs = js_pull_fetch(mut c, b.stream, name, 256, 300, timeout_ms)?
             if msgs.len() == 0 {
                 break
             }
@@ -462,7 +462,7 @@ priv fn obj_collect_meta(
         }
         ()
     }
-    let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream.clone(), name, timeout_ms)? }
+    let del_res: Result<(), Error> = try { js_consumer_delete(mut c, b.stream, name, timeout_ms)? }
     match move del_res {
         .Ok(_) => (),
         .Err(_) => (),
@@ -507,13 +507,13 @@ pub fn obj_watch(
     let cfg = JsConsumerConfig {
         name: name.clone(),
         durable_name: "",
-        deliver_policy: "last_per_subject".clone(),
-        ack_policy: "none".clone(),
+        deliver_policy: "last_per_subject",
+        ack_policy: "none",
         filter_subject: "${b.meta_prefix}>",
         deliver_subject: deliver,
         ..JsConsumerConfig.default_of()
     }
-    let push = js_push_subscribe(mut c, b.stream.clone(), cfg, timeout_ms)?
+    let push = js_push_subscribe(mut c, b.stream, cfg, timeout_ms)?
     ObjWatcher { push }
 }
 

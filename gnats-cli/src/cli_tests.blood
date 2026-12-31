@@ -90,7 +90,7 @@ priv fn cli_delayed_request(url: str, subject: str, payload: str, expect: str) -
     status
 }
 
-priv fn cli_echo_responder(url: str, subject: str, max_msgs: u64) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn cli_echo_responder(url: str, subject: str, max_msgs: u64, ready: std.sync.Channel<u64>) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let conn_res = try { gnats.connect(url, gnats.Options.default())? }
     let conn = match move conn_res {
         .Ok(c) => c,
@@ -104,6 +104,7 @@ priv fn cli_echo_responder(url: str, subject: str, max_msgs: u64) -> u64 needs {
             return 2u64
         }
     }
+    let _ = ready.send(1u64)
     let err: u64 = 0
     let loop_res: Result<(), gnats.Error> = try {
         let i: u64 = 0
@@ -162,7 +163,7 @@ test "CLI pub publishes with headers and global server flag" {
             let (port, child) = cli_start_server([])?
             defer std.sys.IoChild.abort(move child)
             let url = cli_url(port)
-            let c = gnats.connect(url.clone(), gnats.Options.default())?
+            let c = gnats.connect(url, gnats.Options.default())?
             let sub_res = try { gnats.Conn.subscribe(mut c, "cli.pub")? }
             let sub = match move sub_res {
                 .Ok(s) => s,
@@ -204,13 +205,18 @@ test "CLI sub, req, and reply work against live nats-server" {
 
             // req in the caller, direct responder in a worker.
             std.sys.Stdio.Capture.clear_stdout()
+            let echo_ready = std.sync.Channel.new<u64>(1)
             let echo_status: u64 = scope {
-                let t = fork { cli_echo_responder(url.clone(), "cli.req", 1) }
-                std.sys.Clock.sleep(std.time.millis(150))
+                let t = fork { cli_echo_responder(url.clone(), "cli.req", 1, echo_ready) }
+                match echo_ready.recv_timeout(2_000_000_000) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
                 let req_rc = run_with(["-s", url.clone(), "req", "cli.req", "ping"])
                 assert req_rc == 0
                 std.tasks.Task.join(move t).ok() ?? 9u64
             }
+            std.sync.Channel.release(move echo_ready)
             assert echo_status == 0
             assert cap_out().contains("ping")
 
@@ -234,9 +240,13 @@ test "CLI rtt and bench work against a live responder" {
             let (port, child) = cli_start_server([])?
             defer std.sys.IoChild.abort(move child)
             let url = cli_url(port)
+            let echo_ready = std.sync.Channel.new<u64>(1)
             let joined: u64 = scope {
-                let t = fork { cli_echo_responder(url.clone(), "cli.echo", 6) }
-                std.sys.Clock.sleep(std.time.millis(150))
+                let t = fork { cli_echo_responder(url.clone(), "cli.echo", 6, echo_ready) }
+                match echo_ready.recv_timeout(2_000_000_000) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
                 std.sys.Stdio.Capture.clear_stdout()
                 let rtt_rc = run_with(["-s", url.clone(), "rtt", "cli.echo", "--count", "3"])
                 assert rtt_rc == 0
@@ -254,6 +264,7 @@ test "CLI rtt and bench work against a live responder" {
                 assert cap_out().contains("msgs_per_sec=")
                 std.tasks.Task.join(move t).ok() ?? 9u64
             }
+            std.sync.Channel.release(move echo_ready)
             assert joined == 0
         }
     }
@@ -265,7 +276,7 @@ test "CLI user/pass flags authenticate against nats-server" {
             let (port, child) = cli_start_server(["--user", "alice", "--pass", "s3cret"])?
             defer std.sys.IoChild.abort(move child)
             let url = cli_url(port)
-            let c = gnats.connect(url.clone(), gnats.Options.default().with_user_pass("alice", "s3cret"))?
+            let c = gnats.connect(url, gnats.Options.default().with_user_pass("alice", "s3cret"))?
             let sub_res = try { gnats.Conn.subscribe(mut c, "cli.auth")? }
             let sub = match move sub_res {
                 .Ok(s) => s,

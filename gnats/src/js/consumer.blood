@@ -126,7 +126,7 @@ struct JsConsumerCreateRequest {
     pub config: JsConsumerConfig,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct JsSequenceInfo {
     pub consumer_seq: u64 = 0,
     pub stream_seq: u64 = 0,
@@ -256,7 +256,7 @@ pub fn js_consumer_delete(
     }
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct JsPullRequest {
     pub batch: u64 = 0,
     pub expires: u64 = 0,
@@ -278,7 +278,7 @@ priv fn js_pull_collect(
     let base = conn_next_inbox(mut c)?
     let inbox = "${base}.pull"
     let cap = if req.batch > 0 { req.batch + 16 } else { 1024 }
-    let sub_res = try { Conn.subscribe_with(mut c, inbox.clone(), "", 0, cap)? }
+    let sub_res = try { Conn.subscribe_with(mut c, inbox, "", 0, cap)? }
     let sub = match move sub_res {
         .Ok(s) => s,
         .Err(e) => fail e,
@@ -396,10 +396,10 @@ pub fn js_push_subscribe(
     if cfg.deliver_subject.len() == 0 {
         fail Error.Js("push consumer requires deliver_subject")
     }
-    let info = js_consumer_create(mut c, stream.clone(), cfg, timeout_ms)?
+    let info = js_consumer_create(mut c, stream, cfg, timeout_ms)?
     let queue = info.config.deliver_group.clone()
     let deliver_subject = info.config.deliver_subject.clone()
-    let sub_res = try { Conn.subscribe_with(mut c, deliver_subject.clone(), queue, 0, 0)? }
+    let sub_res = try { Conn.subscribe_with(mut c, deliver_subject, queue, 0, 0)? }
     match move sub_res {
         .Ok(sub) => JsPushConsumer { sub, stream: stream.clone(), consumer: info.name.clone(), deliver_subject },
         .Err(e) => fail e,
@@ -459,10 +459,10 @@ priv fn js_ordered_config(name: str, filter: str, start_seq: u64) -> JsConsumerC
     JsConsumerConfig {
         name: name.clone(),
         durable_name: "",
-        deliver_policy: "by_start_sequence".clone(),
+        deliver_policy: "by_start_sequence",
         opt_start_seq: start_seq,
-        ack_policy: "none".clone(),
-        replay_policy: "instant".clone(),
+        ack_policy: "none",
+        replay_policy: "instant",
         filter_subject: filter.clone(),
         ..JsConsumerConfig.default_of()
     }
@@ -472,13 +472,13 @@ priv fn js_ordered_recreate(
     mut c: Conn,
     mut oc: JsOrderedConsumer,
 ) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream.clone(), oc.name.clone(), oc.timeout_ms)? }
+    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream, oc.name, oc.timeout_ms)? }
     match move del {
         .Ok(_) => (),
         .Err(_) => (),
     }
-    let cfg = js_ordered_config(oc.name.clone(), oc.filter_subject.clone(), oc.next_seq)
-    let _ = js_consumer_create(mut c, oc.stream.clone(), cfg, oc.timeout_ms)?
+    let cfg = js_ordered_config(oc.name, oc.filter_subject, oc.next_seq)
+    let _ = js_consumer_create(mut c, oc.stream, cfg, oc.timeout_ms)?
 }
 
 pub fn js_ordered_consumer(
@@ -490,8 +490,8 @@ pub fn js_ordered_consumer(
 ) -> JsOrderedConsumer needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let base = conn_next_inbox(mut c)?
     let name = std.text.replace(base, ".", "_")
-    let cfg = js_ordered_config(name.clone(), filter_subject.clone(), start_seq)
-    let _ = js_consumer_create(mut c, stream.clone(), cfg, timeout_ms)?
+    let cfg = js_ordered_config(name, filter_subject, start_seq)
+    let _ = js_consumer_create(mut c, stream, cfg, timeout_ms)?
     JsOrderedConsumer { stream: stream.clone(), name, filter_subject: filter_subject.clone(), next_seq: start_seq, timeout_ms }
 }
 
@@ -504,7 +504,7 @@ pub fn JsOrderedConsumer.next(
     let attempt: u64 = 0
     while attempt < 8 {
         attempt = attempt + 1
-        let fetched: Result<Vec<JsMessage>, Error> = try { js_pull_fetch(mut c, oc.stream.clone(), oc.name.clone(), 1, effective, effective)? }
+        let fetched: Result<Vec<JsMessage>, Error> = try { js_pull_fetch(mut c, oc.stream, oc.name, 1, effective, effective)? }
         let msgs = match move fetched {
             .Ok(v) => v,
             .Err(_) => {
@@ -514,7 +514,7 @@ pub fn JsOrderedConsumer.next(
         }
         if msgs.len() == 0 {
             // If the consumer vanished, recreate it and try again; otherwise no messages.
-            let info: Result<JsConsumerInfo, Error> = try { js_consumer_info(mut c, oc.stream.clone(), oc.name.clone(), effective)? }
+            let info: Result<JsConsumerInfo, Error> = try { js_consumer_info(mut c, oc.stream, oc.name, effective)? }
             match move info {
                 .Ok(_) => fail Error.Timeout("ordered consumer has no pending messages"),
                 .Err(_) => {
@@ -532,7 +532,7 @@ pub fn JsOrderedConsumer.next(
             continue
         }
         // Sequence gap: if the skipped sequence is still stored, recreate at next_seq.
-        let check: Result<JsStoredMsg, Error> = try { js_stream_get_msg(mut c, oc.stream.clone(), oc.next_seq, effective)? }
+        let check: Result<JsStoredMsg, Error> = try { js_stream_get_msg(mut c, oc.stream, oc.next_seq, effective)? }
         match move check {
             .Ok(_) => {
                 js_ordered_recreate(mut c, mut oc)?
@@ -551,7 +551,7 @@ pub fn JsOrderedConsumer.close(
     mut oc: JsOrderedConsumer,
     mut c: Conn,
 ) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream.clone(), oc.name.clone(), oc.timeout_ms)? }
+    let del: Result<(), Error> = try { js_consumer_delete(mut c, oc.stream, oc.name, oc.timeout_ms)? }
     match move del {
         .Ok(_) => (),
         .Err(_) => (),

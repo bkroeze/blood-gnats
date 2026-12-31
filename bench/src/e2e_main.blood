@@ -2,7 +2,7 @@
 /// Modes: pub, pub_headers, pubsub, req, js_pub, js_pub_async, js_fetch.
 namespace bench
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     provide { crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         let mode = "pub"
@@ -46,7 +46,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         } else {
             match std.sys.Env.var_non_empty("NATS_URL") {
                 .Some(v) => v,
-                .None => "nats://127.0.0.1:4222".clone(),
+                .None => "nats://127.0.0.1:4222",
             }
         }
         let rc = run_mode(mode, url, subject, size, count, subs, warmup)
@@ -237,7 +237,10 @@ priv fn e2e_do_pubsub(url: str, subject: str, size: u64, count: u64, subs_n: u64
             }
             let got: u64 = 0
             while got < count {
-                let _ = try { gnats.Conn.poll(mut sub_conn, .Some(5_000_000_000))? }
+                match try { gnats.Conn.poll(mut sub_conn, .Some(5_000_000_000))? } {
+                    .Ok(_) => (),
+                    .Err(e) => fail e,
+                }
                 while true {
                     match gnats.Sub.try_next(s1) {
                         .Some(_) => got = got + 1,
@@ -290,7 +293,10 @@ priv fn e2e_do_pubsub(url: str, subject: str, size: u64, count: u64, subs_n: u64
             let got: u64 = 0
             let need = count * 4
             while got < need {
-                let _ = try { gnats.Conn.poll(mut sub_conn, .Some(5_000_000_000))? }
+                match try { gnats.Conn.poll(mut sub_conn, .Some(5_000_000_000))? } {
+                    .Ok(_) => (),
+                    .Err(e) => fail e,
+                }
                 while true { match gnats.Sub.try_next(s1) { .Some(_) => got = got + 1, .None => break } }
                 while true { match gnats.Sub.try_next(s2) { .Some(_) => got = got + 1, .None => break } }
                 while true { match gnats.Sub.try_next(s3) { .Some(_) => got = got + 1, .None => break } }
@@ -358,7 +364,7 @@ priv fn e2e_do_req(url: str, subject: str, size: u64, count: u64, warmup: u64) n
             .Ok(_) => (),
             .Err(_) => (),
         }
-        let req_res: Result<Vec<u64>, gnats.Error> = try { e2e_req_samples(url.clone(), subject, payload, count, warmup)? }
+        let req_res: Result<Vec<u64>, gnats.Error> = try { e2e_req_samples(url, subject, payload, count, warmup)? }
         let joined = std.tasks.Task.join(move t).ok() ?? 9u64
         match req_res {
             .Ok(samples) => {
@@ -477,7 +483,7 @@ priv fn e2e_do_js_fetch(url: str, subject: str, size: u64, count: u64) needs { c
     let par: Result<Vec<gnats.JsPubAck>, gnats.Error> = try { gnats.js_async_wait_all(mut conn, mut pre, 15000)? }
     match move par { .Ok(_) => (), .Err(e) => fail e }
 
-    let ccfg = gnats.JsConsumerConfig.durable("BENCH").filter(subject.clone()).ack_policy_kind("explicit")
+    let ccfg = gnats.JsConsumerConfig.durable("BENCH").filter(subject).ack_policy_kind("explicit")
     let cr: Result<gnats.JsConsumerInfo, gnats.Error> = try { gnats.js_consumer_create(mut conn, "BENCH_JS", ccfg, 5000)? }
     match move cr { .Ok(_) => (), .Err(e) => fail e }
 

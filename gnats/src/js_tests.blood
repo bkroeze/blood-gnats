@@ -133,11 +133,11 @@ test "JetStream sync and async publish with dedup and expected headers" {
 
         let h = Headers.new()
         h.add(JS_MSG_ID_HDR, "id-1")
-        let ack1 = js_publish(mut c, "pub.x", b"first", h.clone(), 3000)?
+        let ack1 = js_publish(mut c, "pub.x", b"first", h, 3000)?
         assert ack1.stream == "JSPUB"
         assert ack1.seq == 1
         assert !ack1.duplicate
-        let ack_dup = js_publish(mut c, "pub.x", b"first-again", h.clone(), 3000)?
+        let ack_dup = js_publish(mut c, "pub.x", b"first-again", h, 3000)?
         assert ack_dup.seq == 1
         assert ack_dup.duplicate
 
@@ -266,7 +266,7 @@ test "JetStream pull, push, ordered consumers and ack lifecycle" {
 
         // Consumer update (idempotent config) and single-message pull helpers.
         let cinfo3 = js_consumer_info(mut c, "JSCONS", "pull1", 3000)?
-        let _ = js_consumer_update(mut c, "JSCONS", cinfo3.config.clone(), 3000)?
+        let _ = js_consumer_update(mut c, "JSCONS", cinfo3.config, 3000)?
         let next_cfg = JsConsumerConfig.durable("next1").filter("cons.x")
         let _ = js_consumer_create(mut c, "JSCONS", next_cfg, 3000)?
         let nx = js_pull_next(mut c, "JSCONS", "next1", 2000)?
@@ -312,7 +312,7 @@ test "JetStream pull, push, ordered consumers and ack lifecycle" {
             let om2 = oc.next(mut c, 2000)?
             assert om2.stream_seq == 2
             // Delete the ephemeral consumer to force recreation at next_seq=3.
-            js_consumer_delete(mut c, "JSORD", oc.name.clone(), 3000)?
+            js_consumer_delete(mut c, "JSORD", oc.name, 3000)?
             let om3 = oc.next(mut c, 2000)?
             assert om3.stream_seq == 3
             let om4 = oc.next(mut c, 2000)?

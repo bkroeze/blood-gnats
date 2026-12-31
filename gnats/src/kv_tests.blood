@@ -160,11 +160,6 @@ test "KV bucket CRUD, revisions, CAS, history, keys, watch" {
             .None => assert false,
         }
 
-        let prev = KvBucket.get(mut c, b, "alpha", 3000)?
-        let rev = match prev {
-            .Some(e) => e.revision,
-            .None => 0,
-        }
         let _ = KvBucket.purge(mut c, b, "alpha", 3000)?
         assert KvBucket.get(mut c, b, "alpha", 3000)? is .None
         let hist_purge = KvBucket.history(mut c, b, "alpha", 3000)?

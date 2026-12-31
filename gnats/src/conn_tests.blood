@@ -420,10 +420,16 @@ test "ping timeout reconnects after max_pings_out is exceeded" {
             .with_max_reconnect(20)
         let c = connect(test_url(port), opts)?
         defer Conn.close(move c)
-        std.sys.Clock.sleep(std.time.millis(20))
+        let until_first = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000)
+        while std.sys.Clock.now() < until_first {
+            ()
+        }
         let _ = Conn.poll(mut c, .Some(0))?
         assert Conn.reconnects(c) == 0
-        std.sys.Clock.sleep(std.time.millis(20))
+        let until_second = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000)
+        while std.sys.Clock.now() < until_second {
+            ()
+        }
         let _ = Conn.poll(mut c, .Some(0))?
         assert Conn.reconnects(c) >= 1
         assert Conn.is_connected(c)

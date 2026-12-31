@@ -311,7 +311,7 @@ priv fn build_options(c: Common) -> gnats.Options fails { CliError } {
         fail CliError.Message("--token and --user are mutually exclusive")
     }
     let timeout = timeout_ms(c)
-    let conn_name = if c.name is .Some(n) { n.clone() } else { "gnats-cli".clone() }
+    let conn_name = if c.name is .Some(n) { n.clone() } else { "gnats-cli" }
     let o = gnats.Options.default().with_name(conn_name)
     if timeout > 0 {
         o = o
@@ -320,20 +320,20 @@ priv fn build_options(c: Common) -> gnats.Options fails { CliError } {
             .with_flush_timeout_ms(timeout)
     }
     if c.creds is .Some(path) {
-        o = o.with_creds_file(path.clone())
+        o = o.with_creds_file(path)
     }
     if c.nkey is .Some(seed) {
-        o = o.with_nkey_seed(seed.clone())
+        o = o.with_nkey_seed(seed)
     }
     if c.user is .Some(u) {
         let pw = if c.password is .Some(p) { p.clone() } else { "" }
-        o = o.with_user_pass(u.clone(), pw)
+        o = o.with_user_pass(u, pw)
     }
     if c.token is .Some(t) {
-        o = o.with_token(t.clone())
+        o = o.with_token(t)
     }
     if c.tlsca is .Some(ca) {
-        o = o.with_tls_ca_file(ca.clone())
+        o = o.with_tls_ca_file(ca)
     }
     o
 }
@@ -721,11 +721,11 @@ priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, s
     if action == "create" {
         let name = need_str(a.stream_name, "stream name")?
         let subjects = if a.subjects is .Some(raw) {
-            split_subjects(raw.clone())
+            split_subjects(raw)
         } else {
             ["${name}.>"].to_vec()
         }
-        let cfg0 = gnats.JsStreamConfig.new(name.clone(), subjects).description_text(a.description ?? "").storage_kind(a.storage.clone())
+        let cfg0 = gnats.JsStreamConfig.new(name, subjects).description_text(a.description ?? "").storage_kind(a.storage)
         let cfg1 = if a.max_msgs is .Some(v) { cfg0.max_msgs(if v == 0 { -1 } else { v.to_i64() }) } else { cfg0 }
         let cfg = if a.max_bytes is .Some(v) { cfg1.max_bytes(if v == 0 { -1 } else { v.to_i64() }) } else { cfg1 }
         let info = nats_unwrap(try { gnats.js_stream_create(mut conn, cfg, tmo)? })?
@@ -746,11 +746,11 @@ priv fn do_stream(a: StreamArgs, root: Common) needs { crypto.Crypto, tls.Tls, s
         }
     } else if action == "delete" {
         let name = need_str(a.stream_name, "stream name")?
-        let _ = nats_unwrap(try { gnats.js_stream_delete(mut conn, name.clone(), tmo)? })?
+        let _ = nats_unwrap(try { gnats.js_stream_delete(mut conn, name, tmo)? })?
         emit("deleted stream ${name}\n")?
     } else if action == "purge" {
         let name = need_str(a.stream_name, "stream name")?
-        let purged = nats_unwrap(try { gnats.js_stream_purge(mut conn, name.clone(), tmo)? })?
+        let purged = nats_unwrap(try { gnats.js_stream_purge(mut conn, name, tmo)? })?
         emit("purged ${purged} message(s) from ${name}\n")?
     } else {
         fail CliError.Message("unknown stream action: ${a.action}")
@@ -766,9 +766,9 @@ priv fn do_consumer(a: ConsumerArgs, root: Common) needs { crypto.Crypto, tls.Tl
     if action == "create" {
         let stream = need_str(a.stream, "stream name")?
         let consumer = need_str(a.consumer, "consumer name")?
-        let cfg0 = gnats.JsConsumerConfig.durable(consumer).ack_policy_kind(a.ack_policy.clone()).deliver_policy_kind(a.deliver_policy.clone())
-        let cfg1 = if a.filter is .Some(f) { cfg0.filter(f.clone()) } else { cfg0 }
-        let cfg2 = if a.deliver_to is .Some(d) { cfg1.deliver_to(d.clone()) } else { cfg1 }
+        let cfg0 = gnats.JsConsumerConfig.durable(consumer).ack_policy_kind(a.ack_policy).deliver_policy_kind(a.deliver_policy)
+        let cfg1 = if a.filter is .Some(f) { cfg0.filter(f) } else { cfg0 }
+        let cfg2 = if a.deliver_to is .Some(d) { cfg1.deliver_to(d) } else { cfg1 }
         let cfg = if a.start_seq is .Some(s) { cfg2.start_seq(s) } else { cfg2 }
         let info = nats_unwrap(try { gnats.js_consumer_create(mut conn, stream, cfg, tmo)? })?
         emit("${std.json.encode(info)}\n")?
@@ -780,7 +780,7 @@ priv fn do_consumer(a: ConsumerArgs, root: Common) needs { crypto.Crypto, tls.Tl
     } else if action == "delete" {
         let stream = need_str(a.stream, "stream name")?
         let consumer = need_str(a.consumer, "consumer name")?
-        let _ = nats_unwrap(try { gnats.js_consumer_delete(mut conn, stream, consumer.clone(), tmo)? })?
+        let _ = nats_unwrap(try { gnats.js_consumer_delete(mut conn, stream, consumer, tmo)? })?
         emit("deleted consumer ${consumer}\n")?
     } else if action == "next" {
         let stream = need_str(a.stream, "stream name")?
@@ -811,14 +811,14 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
     let action = a.action.trim()
     if action == "create-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
-        let cfg0 = gnats.KvConfig.new(bucket.clone()).history_count(a.history).storage_kind(a.storage.clone())
-        let cfg = if a.description is .Some(d) { cfg0.description_text(d.clone()) } else { cfg0 }
+        let cfg0 = gnats.KvConfig.new(bucket).history_count(a.history).storage_kind(a.storage)
+        let cfg = if a.description is .Some(d) { cfg0.description_text(d) } else { cfg0 }
         let _ = nats_unwrap(try { gnats.kv_bucket_create(mut conn, cfg, tmo)? })?
         let st = nats_unwrap(try { gnats.kv_bucket_status(mut conn, bucket, tmo)? })?
         emit("${std.json.encode(st)}\n")?
     } else if action == "delete-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
-        let _ = nats_unwrap(try { gnats.kv_bucket_delete(mut conn, bucket.clone(), tmo)? })?
+        let _ = nats_unwrap(try { gnats.kv_bucket_delete(mut conn, bucket, tmo)? })?
         emit("deleted KV bucket ${bucket}\n")?
     } else if action == "buckets" {
         let names = nats_unwrap(try { gnats.kv_bucket_names(mut conn, tmo)? })?
@@ -834,7 +834,7 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
         let b = nats_unwrap(try { gnats.kv_bucket_bind(mut conn, bucket_name, tmo)? })?
         if action == "get" {
             let key = need_str(a.key, "key")?
-            let got = nats_unwrap(try { gnats.KvBucket.get(mut conn, b, key.clone(), tmo)? })?
+            let got = nats_unwrap(try { gnats.KvBucket.get(mut conn, b, key, tmo)? })?
             match got {
                 .Some(e) => {
                     emit_bytes(e.value.view_of())?
@@ -878,7 +878,7 @@ priv fn do_kv(a: KvArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.C
                 emit("${k}\n")?
             }
         } else if action == "watch" {
-            let pattern = if a.key is .Some(p) { p.clone() } else { ">".clone() }
+            let pattern = if a.key is .Some(p) { p.clone() } else { ">" }
             let count = if a.count == 0 { 1 } else { a.count }
             let wres: Result<gnats.KvWatcher, gnats.Error> = try { gnats.KvBucket.watch(mut conn, b, pattern, tmo)? }
             let w = match move wres {
@@ -906,14 +906,14 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
     let action = a.action.trim()
     if action == "create-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
-        let cfg0 = gnats.ObjConfig.new(bucket.clone()).storage_kind(a.storage.clone())
-        let cfg = if a.description is .Some(d) { cfg0.description_text(d.clone()) } else { cfg0 }
+        let cfg0 = gnats.ObjConfig.new(bucket).storage_kind(a.storage)
+        let cfg = if a.description is .Some(d) { cfg0.description_text(d) } else { cfg0 }
         let _ = nats_unwrap(try { gnats.obj_bucket_create(mut conn, cfg, tmo)? })?
         let st = nats_unwrap(try { gnats.obj_bucket_status(mut conn, bucket, tmo)? })?
         emit("${std.json.encode(st)}\n")?
     } else if action == "delete-bucket" {
         let bucket = need_str(a.bucket, "bucket name")?
-        let _ = nats_unwrap(try { gnats.obj_bucket_delete(mut conn, bucket.clone(), tmo)? })?
+        let _ = nats_unwrap(try { gnats.obj_bucket_delete(mut conn, bucket, tmo)? })?
         emit("deleted object bucket ${bucket}\n")?
     } else if action == "buckets" {
         let names = nats_unwrap(try { gnats.obj_bucket_names(mut conn, tmo)? })?
@@ -944,7 +944,7 @@ priv fn do_obj(a: ObjArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys
             emit("${std.json.encode(info)}\n")?
         } else if action == "delete" {
             let name = need_str(a.object_name, "object name")?
-            let _ = nats_unwrap(try { gnats.obj_delete(mut conn, b, name.clone(), tmo)? })?
+            let _ = nats_unwrap(try { gnats.obj_delete(mut conn, b, name, tmo)? })?
             emit("deleted object ${name}\n")?
         } else if action == "list" {
             let list = nats_unwrap(try { gnats.obj_list(mut conn, b, tmo)? })?
@@ -985,7 +985,7 @@ priv fn do_micro(a: MicroArgs, root: Common) needs { crypto.Crypto, tls.Tls, std
     defer gnats.Conn.close(move conn)
     let tmo = timeout_ms(common)
     let action = a.action.trim()
-    let verb = if action == "ping" { "PING".clone() } else if action == "info" { "INFO".clone() } else if action == "stats" { "STATS".clone() } else { fail CliError.Message("unknown micro action: ${a.action}") }
+    let verb = if action == "ping" { "PING" } else if action == "info" { "INFO" } else if action == "stats" { "STATS" } else { fail CliError.Message("unknown micro action: ${a.action}") }
     let service = a.service ?? ""
     let id = a.id ?? ""
     let wait = if a.collect_ms == 0 { tmo } else { a.collect_ms }
@@ -1025,7 +1025,7 @@ pub fn execute(parsed: Cli) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock,
     }
 }
 
-pub fn run_with(args: Vec<str>) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+priv fn run_with(args: Vec<str>) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
     try {
         let parsed = cli.parse<Cli>(args)?
         execute(parsed)

@@ -85,7 +85,7 @@ pub fn JsStreamConfig.default_of() -> JsStreamConfig {
 }
 
 pub fn JsStreamConfig.memory(move c: JsStreamConfig) -> JsStreamConfig {
-    JsStreamConfig { storage: "memory".clone(), ..c }
+    JsStreamConfig { storage: "memory", ..c }
 }
 
 pub fn JsStreamConfig.description_text(move c: JsStreamConfig, text: str) -> JsStreamConfig {
@@ -144,7 +144,7 @@ pub fn JsStreamConfig.retention_kind(move c: JsStreamConfig, kind: str) -> JsStr
     JsStreamConfig { retention: kind.clone(), ..c }
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 pub struct JsStreamState {
     pub messages: u64 = 0,
     pub bytes: u64 = 0,
@@ -233,7 +233,7 @@ pub struct JsStoredMsg {
     pub payload: Vec<u8>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(Copy, std.Json, Eq, Show)
 struct JsMsgDeleteRequest {
     pub seq: u64 = 0,
     pub no_erase: bool = false,

@@ -239,7 +239,7 @@ priv fn read_some_raw(mut c: Conn, deadline_ns: u64) -> ReadOutcome needs { tls.
     .Timeout
 }
 
-priv fn write_pending_raw(mut c: Conn, deadline_ns: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn write_pending_raw(mut c: Conn, deadline_ns: u64) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
     if c.tx_pos >= c.tx.len() {
         if c.tx.len() > 0 {
             c.tx.clear()
@@ -264,7 +264,7 @@ priv fn write_pending_raw(mut c: Conn, deadline_ns: u64) needs { crypto.Crypto, 
     drain_transport(mut c, deadline_ns)?
 }
 
-priv fn write_buffer_raw(mut c: Conn, mut buf: std.bytes.Bytes, deadline_ns: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn write_buffer_raw(mut c: Conn, mut buf: std.bytes.Bytes, deadline_ns: u64) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
     if buf.len() == 0 {
         drain_transport(mut c, deadline_ns)?
         return
@@ -285,7 +285,7 @@ priv fn write_buffer_raw(mut c: Conn, mut buf: std.bytes.Bytes, deadline_ns: u64
     drain_transport(mut c, deadline_ns)?
 }
 
-priv fn flush_control_raw(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn flush_control_raw(mut c: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
     if c.tx_control {
         write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
         c.tx_control = false
@@ -963,7 +963,7 @@ pub fn Conn.publish_msg(
 /// Gracefully drains: flushes buffered commands, unsubscribes all subscriptions, waits for
 /// the server's PONG, then closes. Subscription channels remain readable for already-delivered
 /// messages until the receiver is closed.
-pub fn Conn.drain(move c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Conn.drain(move c: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let conn = c
     if conn.connected {
         for i in 0..conn.subs.len() {
