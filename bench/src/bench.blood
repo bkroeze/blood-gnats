@@ -1,0 +1,7 @@
+namespace bench
+
+pub fn placeholder() -> () {}
+
+test "bare placeholder compiles" {
+    placeholder()
+}

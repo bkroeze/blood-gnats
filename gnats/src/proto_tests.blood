@@ -1,0 +1,330 @@
+namespace gnats
+
+priv fn proto_test_kind_tag(k: FrameKind) -> u64 {
+    match k {
+        .Info => 1,
+        .Msg => 2,
+        .Hmsg => 3,
+        .Ping => 4,
+        .Pong => 5,
+        .Ok => 6,
+        .Err => 7,
+    }
+}
+
+priv fn proto_test_fingerprint_frame(mut out: std.bytes.Bytes, f: Frame, buf: [u8]) {
+    out.push_u64(proto_test_kind_tag(f.kind))
+    out.push_byte(124)
+    out.push_u64(f.sid)
+    out.push_byte(124)
+    out.push_bytes(buf[f.subject_from..f.subject_to])
+    out.push_byte(124)
+    out.push_bytes(buf[f.reply_from..f.reply_to])
+    out.push_byte(124)
+    out.push_bytes(buf[f.headers_from..f.headers_to])
+    out.push_byte(124)
+    out.push_bytes(buf[f.payload_from..f.payload_to])
+    out.push_byte(10)
+}
+
+priv fn proto_test_parse_all(wire: [u8], chunk: u64) -> Vec<u8> {
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < wire.len() || rx.len() > 0 {
+        if pos < wire.len() {
+            let end = std.num.min<u64>(pos + chunk, wire.len())
+            rx.push_bytes(wire[pos..end])
+            pos = end
+        }
+        while rx.len() > 0 {
+            match parse_frame(rx.view_of(), 1_048_576) {
+                .Frame(f) => {
+                    proto_test_fingerprint_frame(mut out, f, rx.view_of())
+                    rx.consume(f.total)
+                }
+                .NeedMore => break,
+                .Malformed(e) => {
+                    out.push_str("malformed:")
+                    out.push_str(std.text.show(e))
+                    return out.into_vec()
+                }
+            }
+        }
+        if pos >= wire.len() && rx.len() > 0 {
+            match parse_frame(rx.view_of(), 1_048_576) {
+                .NeedMore => {
+                    out.push_str("truncated")
+                    break
+                }
+                _ => (),
+            }
+        }
+    }
+    out.into_vec()
+}
+
+test "parse INFO, PING, PONG, +OK and -ERR frames" {
+    let buf = std.bytes.Bytes.new()
+    encode_info(mut buf, "{\"server_id\":\"abc\",\"max_payload\":1048576}")
+    encode_ping(mut buf)
+    encode_pong(mut buf)
+    encode_ok(mut buf)
+    encode_err(mut buf, "Authorization Violation")
+    let data: [u8] = buf.view_of()
+    let pos: u64 = 0
+    match parse_frame(data[pos..], 1024) {
+        .Frame(f) => {
+            assert f.kind is .Info
+            assert std.text.from_utf8_slice(data[f.payload_from..f.payload_to])? == "{\"server_id\":\"abc\",\"max_payload\":1048576}"
+            pos = pos + f.total
+        }
+        _ => assert false,
+    }
+    match parse_frame(data[pos..], 1024) {
+        .Frame(f) => {
+            assert f.kind is .Ping
+            assert f.total == 6
+            pos = pos + f.total
+        }
+        _ => assert false,
+    }
+    match parse_frame(data[pos..], 1024) {
+        .Frame(f) => {
+            assert f.kind is .Pong
+            pos = pos + f.total
+        }
+        _ => assert false,
+    }
+    match parse_frame(data[pos..], 1024) {
+        .Frame(f) => {
+            assert f.kind is .Ok
+            pos = pos + f.total
+        }
+        _ => assert false,
+    }
+    let rem = data[pos..]
+    match parse_frame(rem, 1024) {
+        .Frame(f) => {
+            assert f.kind is .Err
+            assert std.text.from_utf8_slice(rem[f.payload_from..f.payload_to])? == "'Authorization Violation'"
+            assert f.total == data.len() - pos
+        }
+        _ => assert false,
+    }
+}
+
+test "parse MSG with and without reply" {
+    let wire = std.bytes.Bytes.new()
+    encode_msg(mut wire, "foo.bar", 7, "", b"hello")
+    encode_msg(mut wire, "foo.bar", 8, "_INBOX.x.1", b"")
+    let data: [u8] = wire.view_of()
+
+    match parse_frame(data, 1024) {
+        .Frame(f) => {
+            assert f.kind is .Msg
+            assert f.sid == 7
+            assert !f.has_reply
+            assert std.text.from_utf8_slice(frame_subject(f, data))? == "foo.bar"
+            assert frame_payload(f, data).len() == 5
+            assert frame_payload(f, data)[0] == 104
+            let nxt = data[f.total..]
+            match parse_frame(nxt, 1024) {
+                .Frame(g) => {
+                    assert g.kind is .Msg
+                    assert g.sid == 8
+                    assert g.has_reply
+                    assert std.text.from_utf8_slice(frame_reply(g, nxt))? == "_INBOX.x.1"
+                    assert frame_payload(g, nxt).len() == 0
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "parse HMSG carries headers and payload" {
+    let wire = std.bytes.Bytes.new()
+    let hdrs = std.bytes.Bytes.new()
+    let h = Headers.new()
+    h.add("X-Test", "one")
+    h.add("X-Test", "two")
+    h.encode(mut hdrs, 0, "")
+    encode_hmsg(mut wire, "svc.events", 3, "_INBOX.r", hdrs.view_of(), b"payload")
+    let data: [u8] = wire.view_of()
+    match parse_frame(data, 1024) {
+        .Frame(f) => {
+            assert f.kind is .Hmsg
+            assert f.has_headers && f.has_reply
+            assert f.sid == 3
+            let parsed = parse_headers(frame_headers(f, data))?
+            assert parsed.status_code == 0
+            assert parsed.headers.len() == 2
+            let vals = parsed.headers.get_all("x-test")
+            assert vals.len() == 2
+            assert vals[0] == "one" && vals[1] == "two"
+            assert std.text.from_utf8_slice(frame_payload(f, data))? == "payload"
+            assert f.total == data.len()
+        }
+        _ => assert false,
+    }
+}
+
+test "parse HMSG without reply" {
+    let wire = std.bytes.Bytes.new()
+    let hdrs = std.bytes.Bytes.new()
+    let h = Headers.new()
+    h.add("X-No-Reply", "yes")
+    h.encode(mut hdrs, 0, "")
+    encode_hmsg(mut wire, "svc.only", 5, "", hdrs.view_of(), b"data")
+    let data: [u8] = wire.view_of()
+    match parse_frame(data, 1024) {
+        .Frame(f) => {
+            assert f.kind is .Hmsg
+            assert !f.has_reply
+            assert f.has_headers
+            assert f.sid == 5
+            let parsed = parse_headers(frame_headers(f, data))?
+            assert parsed.headers.get("x-no-reply") is .Some("yes")
+            assert std.text.from_utf8_slice(frame_payload(f, data))? == "data"
+            assert f.total == data.len()
+        }
+        _ => assert false,
+    }
+}
+
+test "arbitrary TCP chunk splits parse identically" {
+    let wire = std.bytes.Bytes.new()
+    encode_info(mut wire, "{\"headers\":true}")
+    encode_ping(mut wire)
+    encode_msg(mut wire, "foo.bar", 1, "", b"abc")
+    let hdrs = std.bytes.Bytes.new()
+    let h = Headers.new()
+    h.add("A", "B")
+    h.encode(mut hdrs, 0, "")
+    encode_hmsg(mut wire, "x.y", 2, "reply.1", hdrs.view_of(), b""
+    )
+    encode_msg(mut wire, "x.y", 2, "", b"")
+    encode_err(mut wire, "Slow Consumer")
+    encode_pong(mut wire)
+    encode_ok(mut wire)
+
+    let data: [u8] = wire.view_of()
+    let expected = proto_test_parse_all(data, data.len())
+    let chunk: u64 = 1
+    while chunk <= 17 {
+        let got = proto_test_parse_all(data, chunk)
+        assert std.bytes.eq(got, expected)
+        chunk = chunk + 1
+    }
+    let chunk2: u64 = 1
+    while chunk2 <= data.len() {
+        let got = proto_test_parse_all(data, chunk2)
+        assert std.bytes.eq(got, expected)
+        chunk2 = chunk2 + 7
+    }
+}
+
+test "malformed frames are rejected" {
+    let junk = b"BOGUS line\r\n"
+    match parse_frame(junk, 1024) {
+        .Malformed(e) => assert e is .UnknownVerb,
+        _ => assert false,
+    }
+    let bad_num = b"MSG foo notanum 1\r\nx\r\n"
+    match parse_frame(bad_num, 1024) {
+        .Malformed(e) => assert e is .BadNumber,
+        _ => assert false,
+    }
+    let bad_crlf = b"MSG foo 1 1\r\nxXX"
+    match parse_frame(bad_crlf, 1024) {
+        .Malformed(e) => assert e is .BadCrlf,
+        _ => assert false,
+    }
+    let big = std.bytes.Bytes.new()
+    encode_msg(mut big, "s", 1, "", b"1234567890")
+    match parse_frame(big.view_of(), 4) {
+        .Malformed(e) => assert e is .PayloadTooLarge,
+        _ => assert false,
+    }
+    match parse_frame(b"MSG foo 1 10\r\nabc", 1024) {
+        .NeedMore => assert true,
+        _ => assert false,
+    }
+    let long = std.bytes.Bytes.new()
+    for _ in 0..5000 {
+        long.push_byte(65)
+    }
+    match parse_frame(long.view_of(), 1024) {
+        .Malformed(e) => assert e is .LineTooLong,
+        _ => assert false,
+    }
+}
+
+test "client command encoders emit exact wire bytes" {
+    let out = std.bytes.Bytes.new()
+    encode_connect(mut out, "{\"verbose\":false}")
+    assert std.text.from_utf8_slice(out.view_of())? == "CONNECT {\"verbose\":false}\r\n"
+    out.clear()
+    encode_pub(mut out, "subj", "", b"hi")
+    assert std.text.from_utf8_slice(out.view_of())? == "PUB subj 2\r\nhi\r\n"
+    out.clear()
+    encode_pub(mut out, "subj", "reply.1", b"hi")
+    assert std.text.from_utf8_slice(out.view_of())? == "PUB subj reply.1 2\r\nhi\r\n"
+    out.clear()
+    encode_hpub(mut out, "subj", "r", b"NATS/1.0\r\n\r\n", b"hi")
+    assert std.text.from_utf8_slice(out.view_of())? == "HPUB subj r 12 14\r\nNATS/1.0\r\n\r\nhi\r\n"
+    out.clear()
+    encode_sub(mut out, "foo.*", "workers", 1)
+    assert std.text.from_utf8_slice(out.view_of())? == "SUB foo.* workers 1\r\n"
+    out.clear()
+    encode_sub(mut out, "foo.*", "", 2)
+    assert std.text.from_utf8_slice(out.view_of())? == "SUB foo.* 2\r\n"
+    out.clear()
+    encode_unsub(mut out, 2, .None)
+    assert std.text.from_utf8_slice(out.view_of())? == "UNSUB 2\r\n"
+    out.clear()
+    encode_unsub(mut out, 2, .Some(10))
+    assert std.text.from_utf8_slice(out.view_of())? == "UNSUB 2 10\r\n"
+    out.clear()
+    encode_ping(mut out)
+    assert std.text.from_utf8_slice(out.view_of())? == "PING\r\n"
+    out.clear()
+    encode_pong(mut out)
+    assert std.text.from_utf8_slice(out.view_of())? == "PONG\r\n"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proto_hot_parse(buf: [u8]) -> u64 {
+    let acc: u64 = 0
+    match parse_frame(buf, 1024) {
+        .Frame(f) => {
+            acc = f.total + f.sid + (f.payload_to - f.payload_from)
+        }
+        _ => {
+            acc = 0
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proto_hot_encode(mut out: std.bytes.Bytes, payload: [u8]) -> u64 {
+    out.clear()
+    encode_pub(mut out, "bench.subject", "", payload)
+    out.len()
+}
+
+test "hot parse and encode paths allocate nothing on the heap" {
+    let wire = std.bytes.Bytes.new()
+    encode_msg(mut wire, "bench.subject", 42, "reply.x", b"0123456789abcdef0123456789abcdef")
+    let data: [u8] = wire.view_of()
+    let acc = proto_hot_parse(data)
+    assert acc > 0
+
+    let out = std.bytes.Bytes.with_capacity(128)
+    let payload = b"0123456789abcdef0123456789abcdef"
+    let n = proto_hot_encode(mut out, payload)
+    assert n == 56
+}

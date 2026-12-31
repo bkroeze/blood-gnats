@@ -1,0 +1,19 @@
+namespace gnats
+
+/// Uniform typed error returned by gnats client operations.
+@derive(Eq, Show)
+pub enum Error {
+    Config(str),
+    Io(str),
+    Timeout(str),
+    Protocol(str),
+    Server(str),
+    Auth(str),
+    Closed,
+    NoResponders,
+    InvalidSubject(str),
+    InvalidQueue(str),
+    PayloadTooLarge,
+    Unsupported(str),
+    ReconnectExhausted,
+}

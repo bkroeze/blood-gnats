@@ -1,0 +1,108 @@
+namespace gnats
+
+test "parse NATS server URLs" {
+    let u = parse_server_url("nats://127.0.0.1:4222")?
+    assert u.scheme == "nats"
+    assert u.host == "127.0.0.1"
+    assert u.port == 4222
+    assert u.user == "" && u.password == "" && u.token == ""
+
+    let d = parse_server_url("nats://example.com")?
+    assert d.host == "example.com"
+    assert d.port == 4222
+
+    let hp = parse_server_url("nats://localhost:4333")?
+    assert hp.host == "localhost"
+    assert hp.port == 4333
+
+    let up = parse_server_url("nats://alice:s3cret@db.internal:4222")?
+    assert up.user == "alice"
+    assert up.password == "s3cret"
+    assert up.token == ""
+
+    let tk = parse_server_url("nats://my-token@127.0.0.1:4222")?
+    assert tk.token == "my-token"
+    assert tk.user == "" && tk.password == ""
+
+    let v6 = parse_server_url("nats://[::1]:4223")?
+    assert v6.host == "::1"
+    assert v6.port == 4223
+
+    let enc = parse_server_url("nats://a%20b:p%40ss@localhost")?
+    assert enc.user == "a b"
+    assert enc.password == "p@ss"
+
+    let ws = parse_server_url("ws://example.com")?
+    assert ws.scheme == "ws"
+    assert ws.port == 80
+    let wss = parse_server_url("wss://example.com/ws")?
+    assert wss.scheme == "wss"
+    assert wss.port == 443
+    let tls_url = parse_server_url("tls://example.com")?
+    assert tls_url.scheme == "tls"
+    assert tls_url.port == 4222
+}
+
+test "reject malformed server URLs" {
+    let empty = try { parse_server_url("")? }
+    match empty {
+        .Err(Error.Config(_)) => assert true,
+        _ => assert false,
+    }
+    let scheme = try { parse_server_url("http://localhost:4222")? }
+    match scheme {
+        .Err(Error.Unsupported(_)) => assert true,
+        _ => assert false,
+    }
+    let bad_port = try { parse_server_url("nats://localhost:abc")? }
+    match bad_port {
+        .Err(Error.Config(_)) => assert true,
+        _ => assert false,
+    }
+    let range = try { parse_server_url("nats://localhost:70000")? }
+    match range {
+        .Err(Error.Config(_)) => assert true,
+        _ => assert false,
+    }
+    let v6bad = try { parse_server_url("nats://::1:4222")? }
+    match v6bad {
+        .Err(Error.Config(_)) => assert true,
+        _ => assert false,
+    }
+}
+
+test "resolve server lists and credentials" {
+    let list = resolve_servers("nats://a:4222, nats://b:4223", Options.default())?
+    assert list.len() == 2
+    assert list[0].port == 4222 && list[1].port == 4223
+
+    let defaults = resolve_servers("", Options.default())?
+    assert defaults.len() == 1
+    assert defaults[0].host == "127.0.0.1"
+    assert defaults[0].port == 4222
+
+    let url = parse_server_url("nats://u:p@localhost:4222")?
+    let creds = resolve_credentials(Options.default(), url)
+    assert creds.user == "u" && creds.password == "p" && creds.token == ""
+    let overridden = resolve_credentials(Options.default().with_token("t"), url)
+    assert overridden.token == "t" && overridden.user == ""
+}
+
+test "CONNECT JSON includes options, creds, headers and escaping" {
+    let url = parse_server_url("nats://user:pass@localhost:4222")?
+    let opts = Options.default().with_name("my \"client\"")
+    let json = build_connect_json(opts, url, true)?
+    assert json.contains("\"verbose\":false")
+    assert json.contains("\"protocol\":1")
+    assert json.contains("\"headers\":true")
+    assert json.contains("\"no_responders\":true")
+    assert json.contains("\"name\":\"my \\\"client\\\"\"")
+    assert json.contains("\"user\":\"user\"")
+    assert json.contains("\"pass\":\"pass\"")
+    assert json.contains("\"lang\":\"blood\"")
+
+    let no_hdr = build_connect_json(Options.default(), parse_server_url("nats://tok@localhost")?, false)?
+    assert no_hdr.contains("\"protocol\":0")
+    assert !no_hdr.contains("\"headers\"")
+    assert no_hdr.contains("\"auth_token\":\"tok\"")
+}

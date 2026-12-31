@@ -1,0 +1,94 @@
+namespace gnats
+
+test "crc16 xmodem matches standard check value" {
+    assert crc16_xmodem(b"123456789") == 0x31c3
+    assert crc16_xmodem([]) == 0
+}
+
+test "base32 and base64url match RFC 4648 vectors" {
+    assert base32_encode(b"foobar") == "MZXW6YTBOI"
+    assert base32_decode("MZXW6YTBOI")? == b"foobar".to_vec()
+    assert base64url_encode(b"foobar") == "Zm9vYmFy"
+    assert base64url_encode([0xfb, 0xff]) == "-_8"
+    assert base64url_encode(b"f") == "Zg"
+    assert base64_encode(b"foobar") == "Zm9vYmFy"
+    assert base64_encode(b"f") == "Zg=="
+}
+
+test "NKey seed encode, decode, CRC validation, and public key derivation" {
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = (i + 1).to_u8()
+        i = i + 1
+    }
+    let encoded = encode_nkey_seed(.User, seed)
+    assert encoded.len() == 58
+    assert encoded.starts_with("SU")
+    let decoded = decode_nkey_seed(encoded)?
+    assert decoded.key_type is .User
+    assert decoded.seed == seed
+    assert decoded.public_key.starts_with("U")
+    let pub_raw = decode_nkey_public(decoded.public_key)?
+    let expected_pub = std.crypto.ed25519_public(seed)
+    assert pub_raw == expected_pub
+
+    // Flip a character in the payload and verify CRC rejects it.
+    let flip_at = encoded.len()
+    let bad_char = if encoded.byte(flip_at - 8) == 65 { "B" } else { "A" }
+    let bad = "${encoded[0..flip_at - 8]}${bad_char}${encoded[flip_at - 7..flip_at]}"
+    match try { decode_nkey_seed(bad)? } {
+        .Err(Error.Auth(_)) => assert true,
+        _ => assert false,
+    }
+    match try { decode_nkey_seed("not-a-seed")? } {
+        .Err(Error.Auth(_)) => assert true,
+        _ => assert false,
+    }
+}
+
+test "NKey signing produces a verifiable Ed25519 signature" {
+    provide { crypto.Unaudited } {
+        let seed: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < 32 {
+            seed[i] = (i + 7).to_u8()
+            i = i + 1
+        }
+        let encoded = encode_nkey_seed(.User, seed)
+        let sig = nkey_sign(encoded, b"server-nonce")?
+        let nk = decode_nkey_seed(encoded)?
+        assert sig.public_key == nk.public_key
+        assert sig.signature_b64url.len() == 86
+    }
+}
+
+test "real nsc creds fixture parses and matches the user JWT key" {
+    let c = parse_creds(TEST_CREDS_TEXT)?
+    assert c.jwt == TEST_JWT_USER
+    let nk = decode_nkey_seed(c.seed)?
+    assert nk.key_type is .User
+    assert nk.public_key.len() == 56
+    assert nk.public_key.contains("UAW5PLLPT6FPSCVLXPLY")
+}
+
+test "parse creds extracts JWT and seed blocks and validates the seed" {
+    let seed: [u8; 32] = [0u8; 32]
+    seed[0] = 9
+    let seed_str = encode_nkey_seed(.User, seed)
+    let creds_text = "-----BEGIN NATS USER JWT-----\neyJhbGciOiJlZDI1NTE5LW5rZXkifQ.payload.sig\n------END NATS USER JWT------\n\n************************* IMPORTANT *************************\nNKEY Seed printed below can be used to sign and prove identity.\n\n-----BEGIN USER NKEY SEED-----\n${seed_str}\n------END USER NKEY SEED------\n"
+    let c = parse_creds(creds_text)?
+    assert c.jwt == "eyJhbGciOiJlZDI1NTE5LW5rZXkifQ.payload.sig"
+    assert c.seed == seed_str
+
+    let missing_jwt = "-----BEGIN USER NKEY SEED-----\n${seed_str}\n------END USER NKEY SEED------\n"
+    match try { parse_creds(missing_jwt)? } {
+        .Err(Error.Auth(_)) => assert true,
+        _ => assert false,
+    }
+    let missing_seed = "-----BEGIN NATS USER JWT-----\nabc.def.ghi\n------END NATS USER JWT------\n"
+    match try { parse_creds(missing_seed)? } {
+        .Err(Error.Auth(_)) => assert true,
+        _ => assert false,
+    }
+}

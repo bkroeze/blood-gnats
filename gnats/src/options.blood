@@ -1,0 +1,505 @@
+/// Connection options, NATS URL parsing, and the CONNECT handshake JSON encoder.
+namespace gnats
+
+pub struct Options {
+    pub servers: Vec<str>,
+    pub name: str,
+    pub user: str,
+    pub password: str,
+    pub token: str,
+    pub connect_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub flush_timeout_ms: u64,
+    pub sub_channel_cap: u64,
+    pub auto_flush_bytes: u64,
+    pub reconnect: bool,
+    pub reconnect_wait_ms: u64,
+    pub max_reconnect: u64,
+    pub ping_interval_ms: u64,
+    pub max_pings_out: u64,
+    pub headers: bool,
+    pub no_responders: bool,
+    pub creds_file: str,
+    pub nkey_seed: str,
+    pub jwt: str,
+    pub tls_ca_file: str,
+    pub tls_server_name: str,
+}
+
+pub fn Options.copy_of(o: Options) -> Options {
+    Options {
+        servers: o.servers.clone(),
+        name: o.name.clone(),
+        user: o.user.clone(),
+        password: o.password.clone(),
+        token: o.token.clone(),
+        connect_timeout_ms: o.connect_timeout_ms,
+        write_timeout_ms: o.write_timeout_ms,
+        flush_timeout_ms: o.flush_timeout_ms,
+        sub_channel_cap: o.sub_channel_cap,
+        auto_flush_bytes: o.auto_flush_bytes,
+        reconnect: o.reconnect,
+        reconnect_wait_ms: o.reconnect_wait_ms,
+        max_reconnect: o.max_reconnect,
+        ping_interval_ms: o.ping_interval_ms,
+        max_pings_out: o.max_pings_out,
+        headers: o.headers,
+        no_responders: o.no_responders,
+        creds_file: o.creds_file.clone(),
+        nkey_seed: o.nkey_seed.clone(),
+        jwt: o.jwt.clone(),
+        tls_ca_file: o.tls_ca_file.clone(),
+        tls_server_name: o.tls_server_name.clone(),
+    }
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        servers: [],
+        name: "gnats",
+        user: "",
+        password: "",
+        token: "",
+        connect_timeout_ms: 2000,
+        write_timeout_ms: 5000,
+        flush_timeout_ms: 5000,
+        sub_channel_cap: 4096,
+        auto_flush_bytes: 65536,
+        reconnect: true,
+        reconnect_wait_ms: 2000,
+        max_reconnect: 60,
+        ping_interval_ms: 120000,
+        max_pings_out: 2,
+        headers: true,
+        no_responders: true,
+        creds_file: "",
+        nkey_seed: "",
+        jwt: "",
+        tls_ca_file: "",
+        tls_server_name: "",
+    }
+}
+
+pub fn Options.with_servers(move o: Options, move servers: Vec<str>) -> Options {
+    Options { servers, ..o }
+}
+
+pub fn Options.with_name(move o: Options, name: str) -> Options {
+    Options { name: name.clone(), ..o }
+}
+
+pub fn Options.with_user_pass(move o: Options, user: str, password: str) -> Options {
+    Options { user: user.clone(), password: password.clone(), ..o }
+}
+
+pub fn Options.with_token(move o: Options, token: str) -> Options {
+    Options { token: token.clone(), ..o }
+}
+
+pub fn Options.with_connect_timeout_ms(move o: Options, ms: u64) -> Options {
+    Options { connect_timeout_ms: ms, ..o }
+}
+
+pub fn Options.with_write_timeout_ms(move o: Options, ms: u64) -> Options {
+    Options { write_timeout_ms: ms, ..o }
+}
+
+pub fn Options.with_flush_timeout_ms(move o: Options, ms: u64) -> Options {
+    Options { flush_timeout_ms: ms, ..o }
+}
+
+pub fn Options.with_sub_channel_cap(move o: Options, cap: u64) -> Options {
+    Options { sub_channel_cap: cap, ..o }
+}
+
+pub fn Options.with_auto_flush_bytes(move o: Options, bytes: u64) -> Options {
+    Options { auto_flush_bytes: bytes, ..o }
+}
+
+pub fn Options.with_reconnect(move o: Options, enabled: bool) -> Options {
+    Options { reconnect: enabled, ..o }
+}
+
+pub fn Options.with_reconnect_wait_ms(move o: Options, ms: u64) -> Options {
+    Options { reconnect_wait_ms: ms, ..o }
+}
+
+pub fn Options.with_max_reconnect(move o: Options, n: u64) -> Options {
+    Options { max_reconnect: n, ..o }
+}
+
+pub fn Options.with_ping_interval_ms(move o: Options, ms: u64) -> Options {
+    Options { ping_interval_ms: ms, ..o }
+}
+
+pub fn Options.with_max_pings_out(move o: Options, n: u64) -> Options {
+    Options { max_pings_out: n, ..o }
+}
+
+pub fn Options.with_headers(move o: Options, enabled: bool) -> Options {
+    Options { headers: enabled, ..o }
+}
+
+pub fn Options.with_no_responders(move o: Options, enabled: bool) -> Options {
+    Options { no_responders: enabled, ..o }
+}
+
+pub fn Options.with_creds_file(move o: Options, path: str) -> Options {
+    Options { creds_file: path.clone(), ..o }
+}
+
+pub fn Options.with_nkey_seed(move o: Options, seed: str) -> Options {
+    Options { nkey_seed: seed.clone(), ..o }
+}
+
+pub fn Options.with_jwt(move o: Options, jwt: str) -> Options {
+    Options { jwt: jwt.clone(), ..o }
+}
+
+pub fn Options.with_tls_ca_file(move o: Options, path: str) -> Options {
+    Options { tls_ca_file: path.clone(), ..o }
+}
+
+pub fn Options.with_tls_server_name(move o: Options, name: str) -> Options {
+    Options { tls_server_name: name.clone(), ..o }
+}
+
+/// A parsed NATS server URL. `user`/`password`/`token` come from the URL userinfo
+/// (`nats://user:pass@host` or `nats://token@host`).
+pub struct ServerUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub user: str,
+    pub password: str,
+    pub token: str,
+}
+
+priv fn opts_hex_val(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 {
+        .Some(c - 48)
+    } else if c >= 65 && c <= 70 {
+        .Some(c - 55)
+    } else if c >= 97 && c <= 102 {
+        .Some(c - 87)
+    } else {
+        .None
+    }
+}
+
+priv fn opts_pct_decode(raw: str) -> str fails { Error } {
+    let b: [u8] = raw
+    let pct = std.bytes.find_byte(b, 0, b.len(), 37)
+    if pct == b.len() {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37 {
+            if i + 2 >= b.len() {
+                fail Error.Config("bad percent escape in URL")
+            }
+            let hi = match opts_hex_val(b[i + 1]) {
+                .Some(v) => v,
+                .None => fail Error.Config("bad percent escape in URL"),
+            }
+            let lo = match opts_hex_val(b[i + 2]) {
+                .Some(v) => v,
+                .None => fail Error.Config("bad percent escape in URL"),
+            }
+            out.push_byte((hi << 4) | lo)
+            i = i + 3
+        } else {
+            out.push_byte(b[i])
+            i = i + 1
+        }
+    }
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Config("URL credentials are not valid UTF-8"),
+    }
+}
+
+priv fn opts_slice_str(b: [u8], from: u64, to: u64) -> str fails { Error } {
+    match try { std.text.from_utf8_slice(b[from..to])? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Config("URL is not valid UTF-8"),
+    }
+}
+
+/// Parses `nats://[user[:pass]@]host[:port]` (IPv6 hosts bracketed). Defaults: host 127.0.0.1, port 4222.
+pub fn parse_server_url(raw: str) -> ServerUrl fails { Error } {
+    let s = raw.trim()
+    if s.len() == 0 {
+        fail Error.Config("empty server URL")
+    }
+    let b: [u8] = s
+    let n = b.len()
+    let scheme_end: u64 = 0
+    let has_scheme = false
+    let i: u64 = 0
+    while i + 2 < n {
+        if b[i] == 58 && b[i + 1] == 47 && b[i + 2] == 47 {
+            scheme_end = i
+            has_scheme = true
+            break
+        }
+        i = i + 1
+    }
+    let scheme = "nats"
+    let auth_start: u64 = 0
+    if has_scheme {
+        scheme = opts_slice_str(b, 0, scheme_end)?
+        auth_start = scheme_end + 3
+    }
+    if scheme != "nats" && scheme != "tls" && scheme != "ws" && scheme != "wss" {
+        fail Error.Unsupported("unsupported URL scheme: $scheme")
+    }
+    // Drop any path after the authority.
+    let path_at = std.bytes.find_byte(b, auth_start, n, 47)
+    let auth_end = path_at
+    // Split userinfo at the first '@'.
+    let at = std.bytes.find_byte(b, auth_start, auth_end, 64)
+    let user = ""
+    let password = ""
+    let token = ""
+    let host_start = auth_start
+    if at < auth_end {
+        let info_from = auth_start
+        let info_to = at
+        let colon = std.bytes.find_byte(b, info_from, info_to, 58)
+        if colon < info_to {
+            let raw_user = opts_slice_str(b, info_from, colon)?
+            let raw_pass = opts_slice_str(b, colon + 1, info_to)?
+            user = opts_pct_decode(raw_user)?
+            password = opts_pct_decode(raw_pass)?
+        } else {
+            let raw_tok = opts_slice_str(b, info_from, info_to)?
+            token = opts_pct_decode(raw_tok)?
+        }
+        host_start = at + 1
+    }
+    if host_start >= auth_end {
+        fail Error.Config("server URL has no host")
+    }
+    let host = ""
+    let port: u16 = if scheme == "ws" { 80 } else if scheme == "wss" { 443 } else { 4222 }
+    if b[host_start] == 91 {
+        // Bracketed IPv6 literal.
+        let close = std.bytes.find_byte(b, host_start + 1, auth_end, 93)
+        if close == auth_end {
+            fail Error.Config("unterminated IPv6 host in URL")
+        }
+        host = opts_slice_str(b, host_start + 1, close)?
+        if close + 1 < auth_end {
+            if b[close + 1] != 58 {
+                fail Error.Config("unexpected characters after IPv6 host in URL")
+            }
+            let pstr = opts_slice_str(b, close + 2, auth_end)?
+            port = opts_parse_port(pstr)?
+        }
+    } else {
+        let colon = std.bytes.find_byte(b, host_start, auth_end, 58)
+        if colon < auth_end {
+            // Reject unbracketed IPv6 (more than one colon).
+            let colon2 = std.bytes.find_byte(b, colon + 1, auth_end, 58)
+            if colon2 < auth_end {
+                fail Error.Config("IPv6 host must be bracketed in URL")
+            }
+            host = opts_slice_str(b, host_start, colon)?
+            let pstr = opts_slice_str(b, colon + 1, auth_end)?
+            port = opts_parse_port(pstr)?
+        } else {
+            host = opts_slice_str(b, host_start, auth_end)?
+        }
+    }
+    if host.len() == 0 {
+        fail Error.Config("server URL has no host")
+    }
+    let hbytes: [u8] = host
+    for i in 0..hbytes.len() {
+        let c = hbytes[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            fail Error.Config("invalid whitespace in URL host")
+        }
+    }
+    ServerUrl { scheme, host, port, user, password, token }
+}
+
+priv fn opts_parse_port(s: str) -> u16 fails { Error } {
+    if s.len() == 0 {
+        fail Error.Config("empty port in URL")
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    let n = match parsed {
+        .Some(v) => v,
+        .None => fail Error.Config("invalid port in URL"),
+    }
+    if n == 0 || n > 65535 {
+        fail Error.Config("port out of range in URL")
+    }
+    n.to_u16()
+}
+
+/// Resolves the server list from `url`, else `opts.servers`, else `nats://127.0.0.1:4222`.
+pub fn resolve_servers(url: str, opts: Options) -> Vec<ServerUrl> fails { Error } {
+    let raws: Vec<str> = []
+    if url.len() > 0 {
+        for part in url.split(",") {
+            let p = part.trim()
+            if p.len() > 0 {
+                raws.push(p.clone())
+            }
+        }
+    }
+    if raws.len() == 0 {
+        for part in opts.servers {
+            let p = part.trim()
+            if p.len() > 0 {
+                raws.push(p.clone())
+            }
+        }
+    }
+    if raws.len() == 0 {
+        raws.push("nats://127.0.0.1:4222")
+    }
+    let out: Vec<ServerUrl> = []
+    for r in raws {
+        out.push(parse_server_url(r)?)
+    }
+    out
+}
+
+priv fn opts_push_hex_digit(mut out: std.bytes.Bytes, v: u8) {
+    let digit = if v < 10 { 48 + v } else { 87 + v }
+    out.push_byte(digit)
+}
+
+priv fn opts_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            opts_push_hex_digit(mut out, (c >> 4) & 15)
+            opts_push_hex_digit(mut out, c & 15)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+}
+
+pub struct Credentials {
+    pub user: str,
+    pub password: str,
+    pub token: str,
+}
+
+/// Options credentials win when set; otherwise the server URL's userinfo is used.
+pub fn resolve_credentials(opts: Options, url: ServerUrl) -> Credentials {
+    if opts.token.len() > 0 || opts.user.len() > 0 {
+        return Credentials { user: opts.user.clone(), password: opts.password.clone(), token: opts.token.clone() }
+    }
+    if url.token.len() > 0 {
+        return Credentials { user: "", password: "", token: url.token.clone() }
+    }
+    Credentials { user: url.user.clone(), password: url.password.clone(), token: "" }
+}
+
+/// Builds `CONNECT` with user/pass/token authentication (no NKey/JWT signing).
+pub fn build_connect_json(opts: Options, url: ServerUrl, server_headers: bool) -> str fails { Error } {
+    let creds = resolve_credentials(opts, url)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":")
+    opts_push_json_str(mut out, opts.name)
+    out.push_str(",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":")
+    if server_headers { out.push_str("1") } else { out.push_str("0") }
+    if server_headers && opts.headers {
+        out.push_str(",\"headers\":true")
+        if opts.no_responders {
+            out.push_str(",\"no_responders\":true")
+        }
+    }
+    if creds.user.len() > 0 {
+        out.push_str(",\"user\":")
+        opts_push_json_str(mut out, creds.user)
+        out.push_str(",\"pass\":")
+        opts_push_json_str(mut out, creds.password)
+    }
+    if creds.token.len() > 0 {
+        out.push_str(",\"auth_token\":")
+        opts_push_json_str(mut out, creds.token)
+    }
+    out.push_str("}")
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Config("failed to encode CONNECT JSON"),
+    }
+}
+
+/// Builds `CONNECT` including NKey/JWT authentication fields when configured.
+pub fn build_connect_json_auth(
+    opts: Options,
+    url: ServerUrl,
+    server_headers: bool,
+    nonce: str,
+) -> str needs { crypto.Crypto } fails { Error } {
+    if opts.nkey_seed.len() == 0 {
+        return build_connect_json(opts, url, server_headers)?
+    }
+    let nk = decode_nkey_seed(opts.nkey_seed)?
+    if nk.key_type != .User {
+        fail Error.Auth("NKey seed must be a user seed (SU...)")
+    }
+    let sig = nkey_sign(opts.nkey_seed, nonce)?
+    let creds = resolve_credentials(opts, url)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":")
+    opts_push_json_str(mut out, opts.name)
+    out.push_str(",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":")
+    if server_headers { out.push_str("1") } else { out.push_str("0") }
+    if server_headers && opts.headers {
+        out.push_str(",\"headers\":true")
+        if opts.no_responders {
+            out.push_str(",\"no_responders\":true")
+        }
+    }
+    if creds.user.len() > 0 {
+        out.push_str(",\"user\":")
+        opts_push_json_str(mut out, creds.user)
+        out.push_str(",\"pass\":")
+        opts_push_json_str(mut out, creds.password)
+    }
+    if creds.token.len() > 0 {
+        out.push_str(",\"auth_token\":")
+        opts_push_json_str(mut out, creds.token)
+    }
+    if opts.jwt.len() > 0 {
+        out.push_str(",\"jwt\":")
+        opts_push_json_str(mut out, opts.jwt)
+    }
+    out.push_str(",\"nkey\":")
+    opts_push_json_str(mut out, sig.public_key)
+    out.push_str(",\"sig\":")
+    opts_push_json_str(mut out, sig.signature_b64url)
+    out.push_str("}")
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Config("failed to encode CONNECT JSON"),
+    }
+}

@@ -1,0 +1,393 @@
+/// NKey (base32 + CRC16-XMODEM + Ed25519), base64url, and NATS `.creds` parsing.
+namespace gnats
+
+@derive(Eq, Show, Copy)
+pub enum NKeyType {
+    User,
+    Account,
+    Operator,
+    Server,
+    Cluster,
+}
+
+pub const NKEY_PREFIX_USER: u8 = 160
+pub const NKEY_PREFIX_ACCOUNT: u8 = 0
+pub const NKEY_PREFIX_OPERATOR: u8 = 112
+pub const NKEY_PREFIX_SERVER: u8 = 104
+pub const NKEY_PREFIX_CLUSTER: u8 = 16
+pub const NKEY_PREFIX_SEED: u8 = 144
+
+priv const BASE32_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+priv const BASE64URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+priv const BASE64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn nkey_prefix(t: NKeyType) -> u8 {
+    match t {
+        NKeyType.User => NKEY_PREFIX_USER
+        NKeyType.Account => NKEY_PREFIX_ACCOUNT
+        NKeyType.Operator => NKEY_PREFIX_OPERATOR
+        NKeyType.Server => NKEY_PREFIX_SERVER
+        NKeyType.Cluster => NKEY_PREFIX_CLUSTER
+    }
+}
+
+pub fn nkey_type_from_prefix(p: u8) -> Option<NKeyType> {
+    if p == NKEY_PREFIX_USER { .Some(NKeyType.User) }
+    else if p == NKEY_PREFIX_ACCOUNT { .Some(NKeyType.Account) }
+    else if p == NKEY_PREFIX_OPERATOR { .Some(NKeyType.Operator) }
+    else if p == NKEY_PREFIX_SERVER { .Some(NKeyType.Server) }
+    else if p == NKEY_PREFIX_CLUSTER { .Some(NKeyType.Cluster) }
+    else { .None }
+}
+
+/// CRC16-XMODEM (poly 0x1021, init 0) as used by NATS NKeys.
+pub fn crc16_xmodem(data: [u8]) -> u16 {
+    let crc: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ (data[i].to_u32() << 8)
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 0x8000u32) != 0 {
+                crc = ((crc << 1) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                crc = (crc << 1) & 0xFFFFu32
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    (crc & 0xFFFFu32).to_u16()
+}
+
+pub fn base32_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity((data.len() * 8 + 4) / 5 + 1)
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        buf = ((buf << 8) | data[i].to_u32()) & 0xFFFFu32
+        bits = bits + 8
+        while bits >= 5 {
+            bits = bits - 5
+            let idx = ((buf >> bits) & 31).to_u64()
+            out.push_byte(BASE32_ALPHABET.byte(idx))
+        }
+        i = i + 1
+    }
+    if bits > 0 {
+        let idx = ((buf << (5 - bits)) & 31).to_u64()
+        out.push_byte(BASE32_ALPHABET.byte(idx))
+    }
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn base32_val(c: u8) -> Option<u8> {
+    if c >= 65 && c <= 90 {
+        .Some(c - 65)
+    } else if c >= 50 && c <= 55 {
+        .Some(c - 50 + 26)
+    } else {
+        .None
+    }
+}
+
+pub fn base32_decode(s: str) -> Vec<u8> fails { Error } {
+    let b: [u8] = s
+    if b.len() == 0 {
+        fail Error.Auth("empty base32 input")
+    }
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 61 {
+            // '=' padding is not used by NKeys; reject any trailing non-padding.
+            i = i + 1
+            while i < b.len() {
+                if b[i] != 61 {
+                    fail Error.Auth("invalid base32 padding")
+                }
+                i = i + 1
+            }
+            break
+        }
+        let v = match base32_val(c) {
+            .Some(v) => v,
+            .None => fail Error.Auth("invalid base32 character"),
+        }
+        buf = ((buf << 5) | v.to_u32()) & 0xFFFFu32
+        bits = bits + 5
+        if bits >= 8 {
+            bits = bits - 8
+            out.push(((buf >> bits) & 0xFF).to_u8())
+        }
+        i = i + 1
+    }
+    if bits >= 5 {
+        fail Error.Auth("invalid base32 trailing bits")
+    }
+    if bits > 0 && ((buf & ((1u32 << bits) - 1)) != 0) {
+        fail Error.Auth("non-zero base32 padding bits")
+    }
+    out
+}
+
+pub fn base64url_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4 + 2) / 3 + 1)
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 6) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte((v & 63).to_u64()))
+        i = i + 3
+    }
+    let rem = data.len() - i
+    if rem == 1 {
+        let v = data[i].to_u32() << 16
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+    } else if rem == 2 {
+        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+        out.push_byte(BASE64URL_ALPHABET.byte(((v >> 6) & 63).to_u64()))
+    }
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4 + 2) / 3 + 1)
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i + 2].to_u32()
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 6) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte((v & 63).to_u64()))
+        i = i + 3
+    }
+    let rem = data.len() - i
+    if rem == 1 {
+        let v = data[i].to_u32() << 16
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+        out.push_byte(61)
+        out.push_byte(61)
+    } else if rem == 2 {
+        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 18) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 12) & 63).to_u64()))
+        out.push_byte(BASE64_ALPHABET.byte(((v >> 6) & 63).to_u64()))
+        out.push_byte(61)
+    }
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+pub struct NKeySeed {
+    pub key_type: NKeyType,
+    pub seed: [u8; 32],
+    pub public_key: str,
+}
+
+/// Encodes a seed + type into the `SU...` base32 NKey seed string.
+pub fn encode_nkey_seed(t: NKeyType, seed: [u8; 32]) -> str {
+    let prefix = nkey_prefix(t)
+    let raw = std.bytes.Bytes.with_capacity(36)
+    raw.push_byte(NKEY_PREFIX_SEED | (prefix >> 5))
+    raw.push_byte((prefix & 31) << 3)
+    let i: u64 = 0
+    while i < 32 {
+        raw.push_byte(seed[i])
+        i = i + 1
+    }
+    let crc = crc16_xmodem(raw.view_of())
+    raw.push_byte((crc & 0xFF).to_u8())
+    raw.push_byte(((crc >> 8) & 0xFF).to_u8())
+    base32_encode(raw.view_of())
+}
+
+/// Encodes a 32-byte Ed25519 public key into its NATS NKey string (for example `U...` for users).
+pub fn encode_nkey_public(t: NKeyType, pubkey: [u8; 32]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(35)
+    raw.push_byte(nkey_prefix(t))
+    let i: u64 = 0
+    while i < 32 {
+        raw.push_byte(pubkey[i])
+        i = i + 1
+    }
+    let crc = crc16_xmodem(raw.view_of())
+    raw.push_byte((crc & 0xFF).to_u8())
+    raw.push_byte(((crc >> 8) & 0xFF).to_u8())
+    base32_encode(raw.view_of())
+}
+
+pub fn decode_nkey_public(nkey: str) -> [u8; 32] fails { Error } {
+    let raw = base32_decode(nkey)?
+    if raw.len() != 35 {
+        fail Error.Auth("invalid NKey public length")
+    }
+    let prefix = raw[0]
+    if nkey_type_from_prefix(prefix) is .None {
+        fail Error.Auth("unknown NKey public prefix")
+    }
+    let crc = crc16_xmodem(raw.view_of()[0..33])
+    let want = raw[33].to_u16() | (raw[34].to_u16() << 8)
+    if crc != want {
+        fail Error.Auth("NKey public CRC mismatch")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        out[i] = raw[1 + i]
+        i = i + 1
+    }
+    out
+}
+
+/// Decodes an NKey seed, validates its CRC and type, derives and encodes its public key.
+pub fn decode_nkey_seed(seed_str: str) -> NKeySeed fails { Error } {
+    let raw = base32_decode(seed_str)?
+    if raw.len() != 36 {
+        fail Error.Auth("invalid NKey seed length")
+    }
+    let b1 = raw[0]
+    let b2 = raw[1]
+    if (b1 & 0xF8) != NKEY_PREFIX_SEED {
+        fail Error.Auth("NKey is not a seed")
+    }
+    if (b2 & 0x07) != 0 {
+        fail Error.Auth("invalid NKey seed second byte")
+    }
+    let prefix = ((b1 & 0x07) << 5) | (b2 >> 3)
+    let key_type = match nkey_type_from_prefix(prefix) {
+        .Some(t) => t,
+        .None => fail Error.Auth("unknown NKey seed type"),
+    }
+    let crc = crc16_xmodem(raw.view_of()[0..34])
+    let want = raw[34].to_u16() | (raw[35].to_u16() << 8)
+    if crc != want {
+        fail Error.Auth("NKey seed CRC mismatch")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = raw[2 + i]
+        i = i + 1
+    }
+    let nz = false
+    let k: u64 = 0
+    while k < 32 {
+        if seed[k] != 0 {
+            nz = true
+            break
+        }
+        k = k + 1
+    }
+    if !nz {
+        fail Error.Auth("NKey seed is all zero")
+    }
+    let pubkey = std.crypto.ed25519_public(seed)
+    let public_key = encode_nkey_public(key_type, pubkey)
+    NKeySeed { key_type, seed, public_key }
+}
+
+/// Signature produced by an NKey over a server nonce.
+pub struct NKeySignature {
+    pub public_key: str,
+    pub signature_b64url: str,
+}
+
+/// Signs `message` with the Ed25519 key in `seed_str` through the active `crypto.Crypto` backend.
+pub fn nkey_sign(seed_str: str, message: [u8]) -> NKeySignature needs { crypto.Crypto } fails { Error } {
+    let nk = decode_nkey_seed(seed_str)?
+    let parsed = match try { crypto.ed25519.SecretKey.from_bytes(nk.seed)? } {
+        .Ok(k) => k,
+        .Err(e) => fail Error.Auth("crypto backend rejected Ed25519 seed: ${std.text.show(e)}"),
+    }
+    let sig_res: Result<crypto.ed25519.Signature, crypto.Error> = try { parsed.sign(message)? }
+    parsed.wipe()
+    let sig = match sig_res {
+        .Ok(s) => s,
+        .Err(e) => fail Error.Auth("Ed25519 signing failed: ${std.text.show(e)}"),
+    }
+    let sig_bytes = crypto.ed25519.Signature.to_bytes(sig)
+    NKeySignature {
+        public_key: nk.public_key.clone(),
+        signature_b64url: base64url_encode(sig_bytes[0..64]),
+    }
+}
+
+/// A parsed NATS `.creds` file (JWT + user NKey seed).
+pub struct Creds {
+    pub jwt: str,
+    pub seed: str,
+}
+
+priv fn creds_extract_block(text: str, begin: str, end: str) -> Option<str> {
+    let b: [u8] = text
+    let needle: [u8] = begin
+    let at = std.bytes.find(b, 0, b.len(), needle)
+    if at >= b.len() {
+        return .None
+    }
+    let body_from = at + needle.len()
+    let end_bytes: [u8] = end
+    let end_at = std.bytes.find(b, body_from, b.len(), end_bytes)
+    if end_at >= b.len() {
+        return .None
+    }
+    let slice = text[body_from..end_at].trim()
+    .Some(slice.clone())
+}
+
+/// Parses the JWT and user NKey seed out of a NATS `.creds` file.
+pub fn parse_creds(text: str) -> Creds fails { Error } {
+    let jwt_opt = creds_extract_block(text, "-----BEGIN NATS USER JWT-----", "------END NATS USER JWT------")
+    let jwt = match jwt_opt {
+        .Some(s) => s,
+        .None => fail Error.Auth("missing NATS USER JWT block in creds"),
+    }
+    if jwt.len() == 0 {
+        fail Error.Auth("empty NATS USER JWT in creds")
+    }
+    let seed_opt = creds_extract_block(text, "-----BEGIN USER NKEY SEED-----", "------END USER NKEY SEED------")
+    let seed = match seed_opt {
+        .Some(s) => s,
+        .None => fail Error.Auth("missing USER NKEY SEED block in creds"),
+    }
+    if seed.len() == 0 {
+        fail Error.Auth("empty USER NKEY SEED in creds")
+    }
+    let _ = decode_nkey_seed(seed)?
+    Creds { jwt, seed }
+}
+
+/// Reads and parses a `.creds` file.
+pub fn load_creds(path: str) -> Creds needs { std.sys.Fs } fails { Error } {
+    let bytes = match try { std.sys.Fs.read_regular_bounded(path, 1048576)? } {
+        .Ok(b) => b,
+        .Err(e) => fail Error.Io("failed to read creds file: ${std.text.show(e)}"),
+    }
+    let content: str = match try { std.text.from_utf8_slice(bytes.view_of())? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Auth("creds file is not valid UTF-8"),
+    }
+    match try { parse_creds(content)? } {
+        .Ok(c) => c,
+        .Err(e) => fail e,
+    }
+}

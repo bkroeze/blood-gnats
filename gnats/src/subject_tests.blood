@@ -1,0 +1,78 @@
+namespace gnats
+
+test "publish subject validation" {
+    assert valid_pub_subject("foo")
+    assert valid_pub_subject("foo.bar")
+    assert valid_pub_subject("a.b.c.d")
+    assert valid_pub_subject("_INBOX.nuid.1")
+    assert !valid_pub_subject("")
+    assert !valid_pub_subject(".foo")
+    assert !valid_pub_subject("foo.")
+    assert !valid_pub_subject("foo..bar")
+    assert !valid_pub_subject("foo.*")
+    assert !valid_pub_subject("foo.>")
+    assert !valid_pub_subject("foo bar")
+    assert !valid_pub_subject("foo\tbar")
+    assert !valid_pub_subject("*")
+}
+
+test "subscription subject validation" {
+    assert valid_sub_subject("foo")
+    assert valid_sub_subject("foo.*")
+    assert valid_sub_subject("foo.>")
+    assert valid_sub_subject(">")
+    assert valid_sub_subject("*")
+    assert valid_sub_subject("foo.*.bar")
+    assert valid_sub_subject("foo.bar.>")
+    assert !valid_sub_subject("")
+    assert !valid_sub_subject("foo..*")
+    assert !valid_sub_subject("foo>")
+    assert !valid_sub_subject("foo.>.bar")
+    assert !valid_sub_subject("foo.*bar")
+    assert !valid_sub_subject("foo.bar.")
+    assert !valid_sub_subject("foo. bar")
+}
+
+test "subject wildcard matching" {
+    assert subject_matches("foo", "foo")
+    assert !subject_matches("foo", "bar")
+    assert subject_matches("foo.*", "foo.bar")
+    assert !subject_matches("foo.*", "foo.bar.baz")
+    assert !subject_matches("foo.*", "foo")
+    assert subject_matches("foo.>", "foo.bar")
+    assert subject_matches("foo.>", "foo.bar.baz")
+    assert !subject_matches("foo.>", "foo")
+    assert subject_matches(">", "foo")
+    assert subject_matches(">", "foo.bar")
+    assert subject_matches("*.bar", "foo.bar")
+    assert !subject_matches("*.bar", "foo.baz")
+    assert !subject_matches("*.*", "foo.bar.baz")
+    assert subject_matches("foo.*.baz", "foo.bar.baz")
+    assert subject_matches("foo.*.baz", "foo.x.baz")
+    assert !subject_matches("foo.*.baz", "foo.x.qux")
+    assert subject_matches("foo.bar", "foo.bar")
+    assert !subject_matches("foo.bar", "foo.bar.baz")
+}
+
+test "queue group validation" {
+    assert valid_queue_group("workers")
+    assert valid_queue_group("q-1")
+    assert !valid_queue_group("")
+    assert !valid_queue_group("a b")
+    assert !valid_queue_group("a.*")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn subject_hot_match(pattern: str, subject: str) -> u64 {
+    if subject_matches(pattern, subject) {
+        1
+    } else {
+        0
+    }
+}
+
+test "subject matching allocates nothing" {
+    assert subject_hot_match("foo.*.baz", "foo.bar.baz") == 1
+    assert subject_hot_match("foo.>", "foo.bar.baz") == 1
+    assert subject_hot_match("foo.*", "foo.bar.baz") == 0
+}

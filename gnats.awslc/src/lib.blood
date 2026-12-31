@@ -1,0 +1,92 @@
+/// Optional native FFI backend bundle for gnats: AWS-LC TLS 1.3 and crypto.awslc.
+///
+/// Usage:
+///   provide { std.sys.Host, gnats.awslc.Backend } {
+///       // gnats.connect and Conn operations use tls.awslc.Live and crypto.awslc.Live.
+///   }
+namespace gnats.awslc
+
+pub layer Backend = {
+    tls.awslc.Sys,
+    tls.awslc.Live,
+    crypto.awslc.Sys,
+    crypto.awslc.Live,
+}
+
+priv fn pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn start_tls_server(port: u16, cert: str, key: str) -> std.sys.IoChild needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64()), "--tls", "--tlscert", cert.clone(), "--tlskey", key.clone()]
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return child
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+test "AWSL-C backend drives gnats TLS and NKey crypto" {
+    provide { std.sys.Host, Backend } {
+        let seed: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < 32 {
+            seed[i] = (i + 11).to_u8()
+            i = i + 1
+        }
+        let seed_str = gnats.encode_nkey_seed(.User, seed)
+        let sig = gnats.nkey_sign(seed_str, b"awslc-nonce")?
+        let nk = gnats.decode_nkey_seed(seed_str)?
+        assert sig.public_key == nk.public_key
+        assert sig.signature_b64url.len() == 86
+
+        let tmp = std.test.TempDir.with_prefix("gnats-awslc")?
+        defer tmp.close_quiet()
+        let ca_path = std.text.concat(tmp.path(), "/ca.pem")
+        let cert_path = std.text.concat(tmp.path(), "/server.pem")
+        let key_path = std.text.concat(tmp.path(), "/server.key")
+        let ca_bytes: [u8] = gnats.TEST_CA_PEM
+        let cert_bytes: [u8] = gnats.TEST_SERVER_CERT_PEM
+        let key_bytes: [u8] = gnats.TEST_SERVER_KEY_PEM
+        std.sys.Fs.write_atomic(ca_path, ca_bytes)?
+        std.sys.Fs.write_atomic(cert_path, cert_bytes)?
+        std.sys.Fs.write_atomic(key_path, key_bytes)?
+        let port = pick_port()?
+        let child = start_tls_server(port, cert_path, key_path)?
+        defer std.sys.IoChild.abort(move child)
+        let c = gnats.connect("tls://127.0.0.1:${port}", gnats.Options.default().with_tls_ca_file(ca_path))?
+        defer gnats.Conn.close(move c)
+        assert gnats.Conn.is_connected(c)
+        let s = gnats.Conn.subscribe(mut c, "awslc.tls")?
+        let r: Result<(), gnats.Error> = try {
+            gnats.Conn.publish(mut c, "awslc.tls", b"aws-lc")?
+            gnats.Conn.flush(mut c)?
+            let m = gnats.Sub.next_timeout(mut s, mut c, 2_000_000_000)?
+            assert m.payload == b"aws-lc"
+            ()
+        }
+        gnats.Sub.close(move s)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}

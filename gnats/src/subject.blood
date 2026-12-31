@@ -1,0 +1,166 @@
+/// NATS subject validation and wildcard (`*` single token, `>` tail) matching.
+namespace gnats
+
+priv const DOT: u8 = 46
+priv const STAR: u8 = 42
+priv const GT: u8 = 62
+
+priv fn is_subject_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+/// Validates a publish subject: non-empty tokens, no wildcards, no whitespace.
+pub fn valid_pub_subject(subject: str) -> bool {
+    let b: [u8] = subject
+    let n = b.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    let tok_len: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == DOT {
+            if tok_len == 0 {
+                return false
+            }
+            tok_len = 0
+        } else {
+            if is_subject_ws(c) || c == STAR || c == GT {
+                return false
+            }
+            tok_len = tok_len + 1
+        }
+        i = i + 1
+    }
+    tok_len > 0
+}
+
+/// Validates a subscription subject: publish rules plus full-token `*` and final `>`.
+pub fn valid_sub_subject(subject: str) -> bool {
+    let b: [u8] = subject
+    let n = b.len()
+    if n == 0 {
+        return false
+    }
+    let pos: u64 = 0
+    while true {
+        let start = pos
+        while pos < n && b[pos] != DOT {
+            pos = pos + 1
+        }
+        let end = pos
+        if start == end {
+            return false
+        }
+        let tok_len = end - start
+        if tok_len == 1 && b[start] == GT {
+            return end == n
+        }
+        if tok_len == 1 && b[start] == STAR {
+            // Single-token wildcard.
+        } else {
+            let i = start
+            while i < end {
+                let c = b[i]
+                if is_subject_ws(c) || c == STAR || c == GT {
+                    return false
+                }
+                i = i + 1
+            }
+        }
+        if end == n {
+            return true
+        }
+        pos = end + 1
+    }
+    false
+}
+
+/// Validates a queue group name: non-empty, no whitespace, no wildcards.
+pub fn valid_queue_group(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if is_subject_ws(c) || c == STAR || c == GT {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn subj_find_dot(b: [u8], from: u64, n: u64) -> u64 {
+    let i = from
+    while i < n {
+        if b[i] == DOT {
+            return i
+        }
+        i = i + 1
+    }
+    n
+}
+
+priv fn subj_tok_eq(p: [u8], pf: u64, pt: u64, s: [u8], sf: u64, st: u64) -> bool {
+    if pt - pf != st - sf {
+        return false
+    }
+    let i: u64 = 0
+    while i < pt - pf {
+        if p[pf + i] != s[sf + i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// True when `subject` matches subscription `pattern` (`*` one token, `>` one or more tail tokens).
+pub fn subject_matches(pattern: str, subject: str) -> bool {
+    let p: [u8] = pattern
+    let s: [u8] = subject
+    let pn = p.len()
+    let sn = s.len()
+    if pn == 0 || sn == 0 {
+        return false
+    }
+    let pi: u64 = 0
+    let si: u64 = 0
+    while true {
+        let pf = pi
+        let pt = subj_find_dot(p, pf, pn)
+        let p_last = pt == pn
+        let p_len = pt - pf
+        if p_len == 0 {
+            return false
+        }
+        if p_last && p_len == 1 && p[pf] == GT {
+            // `>` matches one or more remaining tokens: at least one byte remains.
+            return si < sn
+        }
+        if si >= sn {
+            return false
+        }
+        let sf = si
+        let st = subj_find_dot(s, sf, sn)
+        let s_last = st == sn
+        let s_len = st - sf
+        if s_len == 0 {
+            return false
+        }
+        let star = p_len == 1 && p[pf] == STAR
+        if !star && !subj_tok_eq(p, pf, pt, s, sf, st) {
+            return false
+        }
+        if p_last || s_last {
+            return p_last && s_last
+        }
+        pi = pt + 1
+        si = st + 1
+    }
+    false
+}

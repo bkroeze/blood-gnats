@@ -1,0 +1,70 @@
+/// Request/reply over the `_INBOX.<nuid>.*` multiplexed inbox.
+namespace gnats
+
+priv fn conn_next_inbox(mut c: Conn) -> str fails { Error } {
+    c.inbox_seq = c.inbox_seq + 1
+    let out = std.bytes.Bytes.with_capacity(c.inbox_prefix.len() + 24)
+    out.push_str(c.inbox_prefix)
+    out.push_byte(46)
+    out.push_u64(c.inbox_seq)
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Config("failed to encode inbox subject"),
+    }
+}
+
+/// Sends a request to `subject` and waits up to `timeout_ms` (0 uses `flush_timeout_ms`) for a reply.
+pub fn Conn.request(
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Msg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let msg = OutgoingMsg { subject: subject.clone(), reply: "", headers: Headers.new(), payload: payload.to_vec() }
+    Conn.request_msg(mut c, move msg, timeout_ms)?
+}
+
+pub fn Conn.request_with_timeout(
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+    timeout_ms: u64,
+) -> Msg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    Conn.request(mut c, subject, payload, timeout_ms)?
+}
+
+pub fn Conn.request_msg(
+    mut c: Conn,
+    move msg: OutgoingMsg,
+    timeout_ms: u64,
+) -> Msg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let OutgoingMsg { subject, headers, payload, .. } = move msg
+    let reply = conn_next_inbox(mut c)?
+    conn_publish_impl(mut c, subject, reply, headers, payload)?
+    write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    let effective_ms = if timeout_ms == 0 { c.opts.flush_timeout_ms } else { timeout_ms }
+    let deadline = deadline_after_ms(effective_ms)
+    while true {
+        match c.inbox.try_recv() {
+            .Ok(m) => {
+                if m.subject == reply {
+                    if m.status_code == STATUS_NO_RESPONDERS {
+                        fail Error.NoResponders
+                    }
+                    return m
+                }
+            }
+            .Err(_) => (),
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout("request timeout")
+        }
+        let rem = deadline - now
+        let n = Conn.poll(mut c, .Some(rem))?
+        if n == 0 {
+            fail Error.Timeout("request timeout")
+        }
+    }
+    fail Error.Timeout("request timeout")
+}

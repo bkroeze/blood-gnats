@@ -1,0 +1,67 @@
+namespace gnats
+
+priv fn nuid_test_is_base62(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let digit = c >= 48 && c <= 57
+        let upper = c >= 65 && c <= 90
+        let lower = c >= 97 && c <= 122
+        if !(digit || upper || lower) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+test "NUID has 22 base62 chars, unique sequence, stable prefix" {
+    provide { std.sys.Random.Live } {
+    let n = Nuid.new()?
+    let seen = std.Set.new<str>()
+    let first = n.next_str()?
+    assert first.len() == NUID_LENGTH
+    assert nuid_test_is_base62(first)
+    seen.insert(move first.clone())
+    let prefix = first[0..12].clone()
+    let prev = first
+    let count: u64 = 1
+    while count < 1000 {
+        let cur = n.next_str()?
+        assert cur.len() == NUID_LENGTH
+        assert nuid_test_is_base62(cur)
+        assert cur[0..12] == prefix
+        assert cur > prev
+        assert !seen.contains(cur)
+        seen.insert(move cur.clone())
+        prev = cur
+        count = count + 1
+    }
+    assert seen.len() == 1000
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nuid_hot_next(mut n: Nuid) -> u64 needs { std.sys.Random } {
+    let out: [u8; 22] = [0u8; 22]
+    match try { n.next_into(mut out)? } {
+        .Ok(_) => {
+            let acc: u64 = 0
+            for i in 0..22 {
+                acc = acc + out[i].to_u64()
+            }
+            acc
+        }
+        .Err(_) => 0,
+    }
+}
+
+test "NUID next_into allocates nothing" {
+    provide { std.sys.Random.Live } {
+    let n = Nuid.new()?
+    let a = nuid_hot_next(mut n)
+    let b = nuid_hot_next(mut n)
+    assert a > 0 && b > 0
+    }
+}

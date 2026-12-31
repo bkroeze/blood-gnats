@@ -1,0 +1,39 @@
+namespace gnats
+
+/// A message delivered by a subscription or request/reply exchange.
+pub struct Msg {
+    pub subject: str,
+    pub reply: str,
+    pub payload: Vec<u8>,
+    pub headers: Headers,
+    pub status_code: u16,
+    pub status_desc: str,
+}
+
+pub fn Msg.is_no_responders(m: Msg) -> bool {
+    m.status_code == STATUS_NO_RESPONDERS
+}
+
+pub fn Msg.header(m: Msg, key: str) -> Option<str> {
+    m.headers.get(key)
+}
+
+/// A message to publish, with optional reply subject and headers.
+pub struct OutgoingMsg {
+    pub subject: str,
+    pub reply: str,
+    pub headers: Headers,
+    pub payload: Vec<u8>,
+}
+
+pub fn OutgoingMsg.new(move subject: str, move payload: Vec<u8>) -> OutgoingMsg {
+    OutgoingMsg { subject, reply: "", headers: Headers.new(), payload }
+}
+
+pub fn OutgoingMsg.with_reply(move m: OutgoingMsg, reply: str) -> OutgoingMsg {
+    OutgoingMsg { reply: reply.clone(), ..m }
+}
+
+pub fn OutgoingMsg.with_headers(move m: OutgoingMsg, move headers: Headers) -> OutgoingMsg {
+    OutgoingMsg { headers, ..m }
+}

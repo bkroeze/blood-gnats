@@ -1,0 +1,1039 @@
+/// Transport layer: TCP, TLS 1.3 via tls.io, and RFC 6455 WebSocket (ws:// / wss://) framing.
+namespace gnats
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+@derive(Copy, Eq, Show)
+pub enum SendStep {
+    Wrote(u64),
+    WouldBlock,
+    Interrupted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecvStep {
+    Data(u64),
+    WouldBlock,
+    Interrupted,
+    Eof,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlushStep {
+    Done,
+    Pending,
+}
+
+priv linear struct RawStream {
+    priv fd: Option<std.os.Fd>,
+    priv tls: Option<tls.io.Stream>,
+}
+
+priv fn raw_from_fd(move fd: std.os.Fd) -> RawStream {
+    RawStream { fd: .Some(fd), tls: .None }
+}
+
+priv fn raw_fd(r: RawStream) -> i32 {
+    if r.fd is .Some(f) {
+        return f.borrow().raw_fd()
+    }
+    if r.tls is .Some(s) {
+        return s.borrow_fd().raw_fd()
+    }
+    -1
+}
+
+priv fn raw_put_tls(mut r: RawStream, move s: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
+    let old = std.mem.replace(mut r.tls, .Some(s))
+    match move old {
+        .Some(x) => tls.io.Stream.close(move x),
+        .None => (),
+    }
+}
+
+priv fn raw_close(move r: RawStream) needs { std.sys.Net, tls.Tls } {
+    let RawStream { fd, tls: tls_opt } = move r
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f),
+        .None => (),
+    }
+    match move tls_opt {
+        .Some(s) => tls.io.Stream.close(move s),
+        .None => (),
+    }
+}
+
+priv fn raw_set_nonblocking(r: RawStream) needs { std.sys.Net } fails { Error } {
+    if r.fd is .Some(f) {
+        match try { std.sys.Net.set_nonblocking(f, true)? } {
+            .Ok(_) => (),
+            .Err(err) => fail Error.Io(std.text.show(err)),
+        }
+    }
+}
+
+priv fn trans_is_would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock {
+        return true
+    }
+    if err.kind is .Other { code } {
+        return code == std.os.EAGAIN
+    }
+    false
+}
+
+priv fn raw_send_fd(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> SendStep needs { std.sys.Net } fails { Error } {
+    let step: SendStep = try {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        .Wrote(n)
+    } catch {
+        err => {
+            if err.is_interrupted() {
+                .Interrupted
+            } else if trans_is_would_block(err) {
+                .WouldBlock
+            } else {
+                fail Error.Io(std.text.show(err))
+            }
+        }
+    }
+    if step is .Wrote(n) {
+        if n == 0 {
+            fail Error.Io("socket write made no progress")
+        }
+    }
+    step
+}
+
+priv fn raw_recv_fd(fd: std.os.Fd, mut dst: std.bytes.Bytes, max_bytes: u64) -> RecvStep needs { std.sys.Net } fails { Error } {
+    let cap = if max_bytes > 65536 { 65536 } else { max_bytes }
+    if cap == 0 {
+        return .WouldBlock
+    }
+    let step: RecvStep = try {
+        let n = std.sys.Net.recv_upto(fd, mut dst, cap)?
+        if n == 0 { .Eof } else { .Data(n) }
+    } catch {
+        err => {
+            if err.is_interrupted() {
+                .Interrupted
+            } else if trans_is_would_block(err) {
+                .WouldBlock
+            } else {
+                fail Error.Io(std.text.show(err))
+            }
+        }
+    }
+    step
+}
+
+priv fn raw_try_send_from(mut r: RawStream, tx: std.bytes.Bytes, from: u64) -> SendStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    if r.fd is .Some(fd) {
+        return raw_send_fd(fd, tx, from)?
+    }
+    if from >= tx.len() {
+        return .Wrote(0)
+    }
+    // Flush any pending TLS ciphertext before accepting new plaintext.
+    let old = std.mem.replace(mut r.tls, .None)
+    let s = match move old {
+        .Some(v) => v,
+        .None => fail Error.Closed,
+    }
+    if s.wants_write() {
+        match s.flush() {
+            tls.io.Flush.Done => (),
+            tls.io.Flush.Pending => {
+                raw_put_tls(mut r, move s)
+                return .WouldBlock
+            }
+            tls.io.Flush.Failed { error } => {
+                raw_put_tls(mut r, move s)
+                fail Error.Io(std.text.show(error))
+            }
+        }
+    }
+    let plain = tx.view_of()[from..tx.len()]
+    let (next, flow) = s.write(plain)
+    raw_put_tls(mut r, move next)
+    match flow {
+        tls.io.Flow.Moved { n } => {
+            if n == 0 { .WouldBlock } else { .Wrote(n) }
+        }
+        tls.io.Flow.Blocked => .WouldBlock,
+        tls.io.Flow.Ended => fail Error.Closed,
+        tls.io.Flow.Failed { error } => fail Error.Io(std.text.show(error)),
+    }
+}
+
+priv fn raw_try_recv(mut r: RawStream, mut dst: std.bytes.Bytes, max_bytes: u64) -> RecvStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    if r.fd is .Some(fd) {
+        return raw_recv_fd(fd, mut dst, max_bytes)?
+    }
+    let old = std.mem.replace(mut r.tls, .None)
+    let s = match move old {
+        .Some(v) => v,
+        .None => fail Error.Closed,
+    }
+    let (next, flow) = s.read(mut dst)
+    raw_put_tls(mut r, move next)
+    match flow {
+        tls.io.Flow.Moved { n } => if n == 0 { .WouldBlock } else { .Data(n) },
+        tls.io.Flow.Blocked => .WouldBlock,
+        tls.io.Flow.Ended => .Eof,
+        tls.io.Flow.Failed { error } => fail Error.Io(std.text.show(error)),
+    }
+}
+
+priv fn raw_try_flush(mut r: RawStream) -> FlushStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    if r.fd is .Some(_) {
+        return .Done
+    }
+    let old = std.mem.replace(mut r.tls, .None)
+    let s = match move old {
+        .Some(v) => v,
+        .None => return .Done,
+    }
+    let out = match s.flush() {
+        tls.io.Flush.Done => .Done,
+        tls.io.Flush.Pending => .Pending,
+        tls.io.Flush.Failed { error } => {
+            raw_put_tls(mut r, move s)
+            fail Error.Io(std.text.show(error))
+        }
+    }
+    raw_put_tls(mut r, move s)
+    out
+}
+
+priv fn raw_wants_flush(r: RawStream) -> bool {
+    if r.tls is .Some(s) {
+        return s.wants_write()
+    }
+    false
+}
+
+struct WsState {
+    priv rx: std.bytes.Bytes,
+    priv out: std.bytes.Bytes,
+    priv out_pos: u64,
+    priv out_app_len: u64,
+    priv ctrl: std.bytes.Bytes,
+    priv ctrl_pos: u64,
+    priv rng: u64,
+    priv peer_closed: bool,
+}
+
+priv fn ws_next_u32(mut w: WsState) -> u32 {
+    let x = w.rng
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15u64
+    }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    w.rng = x
+    let v = std.u64.saturating_mul(x, 2685821657736338717u64)
+    ((v >> 32) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn ws_mask_bytes(mask: [u8; 4], mut out: std.bytes.Bytes, payload: [u8]) {
+    out.reserve(payload.len)
+    let i: u64 = 0
+    while i < payload.len() {
+        out.push_byte(payload[i] ^ mask[i & 3])
+        i = i + 1
+    }
+}
+
+priv fn ws_build_frame(m: u32, opcode: u8, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(0x80u8 | opcode)
+    let n = payload.len
+    if n <= 125 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    let mask: [u8; 4] = [
+        (m & 0xFF).to_u8(),
+        ((m >> 8) & 0xFF).to_u8(),
+        ((m >> 16) & 0xFF).to_u8(),
+        ((m >> 24) & 0xFF).to_u8(),
+    ]
+    out.push_byte(mask[0])
+    out.push_byte(mask[1])
+    out.push_byte(mask[2])
+    out.push_byte(mask[3])
+    ws_mask_bytes(mask, mut out, payload)
+}
+
+priv fn ws_try_send(mut raw: RawStream, mut w: WsState, tx: std.bytes.Bytes, from: u64) -> SendStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    // Control frames (pong) are flushed first.
+    if w.ctrl.len() > 0 {
+        match raw_try_send_from(mut raw, w.ctrl, w.ctrl_pos)? {
+            .Wrote(n) => {
+                w.ctrl_pos = w.ctrl_pos + n
+                if w.ctrl_pos >= w.ctrl.len() {
+                    w.ctrl.clear()
+                    w.ctrl_pos = 0
+                } else {
+                    return .WouldBlock
+                }
+            }
+            .WouldBlock => return .WouldBlock,
+            .Interrupted => return .Interrupted,
+        }
+    }
+    if w.out.len() > 0 {
+        match raw_try_send_from(mut raw, w.out, w.out_pos)? {
+            .Wrote(n) => {
+                w.out_pos = w.out_pos + n
+                if w.out_pos >= w.out.len() {
+                    let app = w.out_app_len
+                    w.out.clear()
+                    w.out_pos = 0
+                    w.out_app_len = 0
+                    return .Wrote(app)
+                }
+                return .WouldBlock
+            }
+            .WouldBlock => return .WouldBlock,
+            .Interrupted => return .Interrupted,
+        }
+    }
+    if from >= tx.len() {
+        return .Wrote(0)
+    }
+    let payload = tx.view_of()[from..tx.len()]
+    let m = ws_next_u32(mut w)
+    ws_build_frame(m, 2u8, payload, mut w.out)
+    w.out_pos = 0
+    w.out_app_len = payload.len
+    match raw_try_send_from(mut raw, w.out, 0)? {
+        .Wrote(n) => {
+            w.out_pos = n
+            if w.out_pos >= w.out.len() {
+                let app = w.out_app_len
+                w.out.clear()
+                w.out_pos = 0
+                w.out_app_len = 0
+                return .Wrote(app)
+            }
+            .WouldBlock
+        }
+        .WouldBlock => .WouldBlock,
+        .Interrupted => .Interrupted,
+    }
+}
+
+priv fn ws_try_flush(mut raw: RawStream, mut w: WsState) -> FlushStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    if w.ctrl.len() > 0 {
+        match raw_try_send_from(mut raw, w.ctrl, w.ctrl_pos)? {
+            .Wrote(n) => {
+                w.ctrl_pos = w.ctrl_pos + n
+                if w.ctrl_pos >= w.ctrl.len() {
+                    w.ctrl.clear()
+                    w.ctrl_pos = 0
+                } else {
+                    return .Pending
+                }
+            }
+            .WouldBlock => return .Pending,
+            .Interrupted => return .Pending,
+        }
+    }
+    if raw_wants_flush(raw) {
+        return raw_try_flush(mut raw)?
+    }
+    .Done
+}
+
+priv fn ws_parse_header(rx: std.bytes.Bytes) -> Option<(u64, u8, bool, u64, [u8; 4])> {
+    // Returns (header_len, opcode, masked, payload_len, mask_key) when complete.
+    if rx.len() < 2 {
+        return .None
+    }
+    let b0 = rx.byte(0)
+    let b1 = rx.byte(1)
+    let opcode = b0 & 0x0F
+    let fin = (b0 & 0x80) != 0
+    let _ = fin
+    let masked = (b1 & 0x80) != 0
+    let len7 = (b1 & 0x7F).to_u64()
+    let hdr: u64 = 2
+    let payload_len: u64 = if len7 < 126 {
+        len7
+    } else if len7 == 126 {
+        if rx.len() < 4 { return .None }
+        hdr = 4
+        let hi = rx.byte(2).to_u64()
+        let lo = rx.byte(3).to_u64()
+        (hi << 8) | lo
+    } else {
+        if rx.len() < 10 { return .None }
+        hdr = 10
+        let v: u64 = 0
+        let i: u64 = 0
+        while i < 8 {
+            v = (v << 8) | rx.byte(2 + i).to_u64()
+            i = i + 1
+        }
+        v
+    }
+    let mask: [u8; 4] = [0, 0, 0, 0]
+    if masked {
+        if rx.len() < hdr + 4 { return .None }
+        mask[0] = rx.byte(hdr)
+        mask[1] = rx.byte(hdr + 1)
+        mask[2] = rx.byte(hdr + 2)
+        mask[3] = rx.byte(hdr + 3)
+        hdr = hdr + 4
+    }
+    if rx.len() < hdr + payload_len {
+        return .None
+    }
+    .Some((hdr, opcode, masked, payload_len, mask))
+}
+
+priv fn ws_try_recv(mut raw: RawStream, mut w: WsState, mut dst: std.bytes.Bytes, max_bytes: u64) -> RecvStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    // Flush any pending control frames opportunistically.
+    if w.ctrl.len() > 0 {
+        match ws_try_flush(mut raw, mut w)? {
+            .Done => (),
+            .Pending => (),
+        }
+    }
+    let _ = max_bytes
+    while true {
+        let parsed = ws_parse_header(w.rx)
+        if parsed is .Some(hdr_info) {
+            let (hdr_len, opcode, masked, payload_len, mask) = hdr_info
+            if payload_len > 16 * 1024 * 1024 {
+                fail Error.Protocol("WebSocket frame too large")
+            }
+            if opcode == 8 {
+                // Close frame.
+                w.rx.consume(hdr_len + payload_len)
+                w.peer_closed = true
+                return .Eof
+            }
+            if opcode == 9 {
+                // Ping -> queue a masked Pong with the same payload.
+                let payload = w.rx.view_of()[hdr_len..hdr_len + payload_len]
+                let unmasked = std.bytes.Bytes.with_capacity(payload_len)
+                let i: u64 = 0
+                while i < payload_len {
+                    unmasked.push_byte(payload[i] ^ if masked { mask[i & 3] } else { 0u8 })
+                    i = i + 1
+                }
+                w.ctrl.clear()
+                let m = ws_next_u32(mut w)
+                ws_build_frame(m, 10u8, unmasked.view_of(), mut w.ctrl)
+                w.ctrl_pos = 0
+                w.rx.consume(hdr_len + payload_len)
+                let _ = ws_try_flush(mut raw, mut w)?
+                continue
+            }
+            if opcode == 10 {
+                // Pong.
+                w.rx.consume(hdr_len + payload_len)
+                continue
+            }
+            if opcode == 2 || opcode == 1 || opcode == 0 {
+                // Data frame: unmask in place and append to dst.
+                if masked {
+                    let bytes = w.rx.slice_mut(hdr_len, hdr_len + payload_len)
+                    let i: u64 = 0
+                    while i < payload_len {
+                        bytes[i] = bytes[i] ^ mask[i & 3]
+                        i = i + 1
+                    }
+                }
+                let payload = w.rx.view_of()[hdr_len..hdr_len + payload_len]
+                dst.push_bytes(payload)
+                w.rx.consume(hdr_len + payload_len)
+                if payload_len > 0 {
+                    return .Data(payload_len)
+                }
+                continue
+            }
+            // Ignore unknown opcodes.
+            w.rx.consume(hdr_len + payload_len)
+            continue
+        }
+        // Need more bytes.
+        match raw_try_recv(mut raw, mut w.rx, 65536)? {
+            .Data(_) => continue,
+            .WouldBlock => return .WouldBlock,
+            .Interrupted => return .Interrupted,
+            .Eof => return .Eof,
+        }
+    }
+    .WouldBlock
+}
+
+pub linear struct Transport {
+    priv raw: RawStream,
+    priv ws: Option<WsState>,
+}
+
+priv fn trans_dial_timeout(deadline_ns: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { Error } {
+    if deadline_ns == std.u64.MAX {
+        return .None
+    }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail Error.Timeout("connection timed out")
+    }
+    let rem = deadline_ns - now
+    let raw_sec = rem / 1_000_000_000
+    let raw_nsec = rem % 1_000_000_000
+    let sec = if raw_sec > 3600 { 3600 } else { raw_sec }
+    let nsec = if raw_sec > 3600 {
+        0
+    } else if sec == 0 && raw_nsec == 0 {
+        1
+    } else {
+        raw_nsec
+    }
+    .Some(std.os.Timespec { sec: sec.to_i64(), nsec: nsec.to_i64() })
+}
+
+priv fn trans_map_connect_error(err: std.sys.IoError) -> Error {
+    if err.kind is .TimedOut {
+        return Error.Timeout("connection timed out")
+    }
+    Error.Io(std.text.show(err))
+}
+
+priv fn trans_dial_ip(
+    ip: std.sys.IpAddr,
+    port: u16,
+    deadline_ns: u64,
+) -> Transport needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let ts = trans_dial_timeout(deadline_ns)?
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), ts)?
+    } catch {
+        err => fail trans_map_connect_error(err)
+    }
+    Transport { raw: raw_from_fd(move fd), ws: .None }
+}
+
+/// Dials `host:port` over TCP, resolving hostnames through `std.sys.Dns` with one shared deadline.
+pub fn Transport.dial(host: str, port: u16, deadline_ns: u64) -> Transport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let ip_opt: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if ip_opt is .Some(ip) {
+        return trans_dial_ip(ip, port, deadline_ns)?
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail Error.Io(std.text.show(err))
+    }
+    if addrs.len() == 0 {
+        fail Error.Io("DNS lookup returned no addresses")
+    }
+    let last: Error = Error.Io("DNS lookup yielded no connectable addresses")
+    for i in 0..addrs.len() {
+        let a = addrs[i]
+        let parsed: Option<std.sys.IpAddr> = try {
+            .Some(std.sys.IpAddr.parse(a)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if parsed is .Some(ip) {
+            let timeout = trans_dial_timeout(deadline_ns)?
+            let dialed: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout)?)
+            } catch {
+                err => {
+                    last = trans_map_connect_error(err)
+                    .None
+                }
+            }
+            match move dialed {
+                .Some(fd) => return Transport { raw: raw_from_fd(move fd), ws: .None },
+                .None => (),
+            }
+        }
+    }
+    fail last
+}
+
+pub fn Transport.set_nonblocking(t: Transport) needs { std.sys.Net } fails { Error } {
+    raw_set_nonblocking(t.raw)?
+}
+
+pub fn Transport.raw_fd(t: Transport) -> i32 {
+    raw_fd(t.raw)
+}
+
+pub fn Transport.close(move t: Transport) needs { std.sys.Net, tls.Tls } {
+    let Transport { raw, .. } = move t
+    raw_close(move raw)
+}
+
+/// One nonblocking send attempt from `from` in `tx`. Partial progress is reported as `Wrote(n)`.
+pub fn Transport.try_send_from(mut t: Transport, tx: std.bytes.Bytes, from: u64) -> SendStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    let ws_opt = std.mem.replace(mut t.ws, .None)
+    match move ws_opt {
+        .None => raw_try_send_from(mut t.raw, tx, from)?,
+        .Some(w) => {
+            let step = ws_try_send(mut t.raw, mut w, tx, from)?
+            t.ws = .Some(w)
+            step
+        }
+    }
+}
+
+/// One nonblocking receive attempt appending into `dst`.
+pub fn Transport.try_recv(mut t: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> RecvStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    let ws_opt = std.mem.replace(mut t.ws, .None)
+    match move ws_opt {
+        .None => raw_try_recv(mut t.raw, mut dst, max_bytes)?,
+        .Some(w) => {
+            let w2 = w
+            let step = ws_try_recv(mut t.raw, mut w2, mut dst, max_bytes)?
+            t.ws = .Some(w2)
+            step
+        }
+    }
+}
+
+/// Drains queued TLS ciphertext or WebSocket control frames.
+pub fn Transport.is_tls(t: Transport) -> bool {
+    if t.raw.tls is .Some(_) {
+        return true
+    }
+    false
+}
+
+pub fn Transport.is_ws(t: Transport) -> bool {
+    if t.ws is .Some(_) {
+        return true
+    }
+    false
+}
+
+priv fn trans_wait_fd(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    fd: i32,
+    want_read: bool,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let interest = if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    let mod_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.modify(
+            mut poll,
+            fd,
+            std.sys.Token { raw: 1 },
+            interest,
+        )?
+    }
+    if mod_res is .Err(err) {
+        fail Error.Io(std.text.show(err))
+    }
+    while true {
+        let timeout: Option<u64> = if deadline_ns == std.u64.MAX {
+            .None
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return false
+            }
+            .Some(deadline_ns - now)
+        }
+        events.clear()
+        let waited_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.wait(mut poll, mut events, timeout)?
+        }
+        let ready = match waited_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                fail Error.Io(std.text.show(err))
+            }
+        }
+        if ready == 0 {
+            return false
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.error || ev.hangup {
+                return true
+            }
+            if want_read && ev.readable {
+                return true
+            }
+            if !want_read && ev.writable {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn trans_poll_close(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Upgrades the transport's TCP socket to TLS 1.3 using the active `tls.Tls` backend.
+pub fn Transport.upgrade_tls(
+    mut t: Transport,
+    server_name: str,
+    ca_file: str,
+    deadline_ns: u64,
+) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let fd_opt = std.mem.replace(mut t.raw.fd, .None)
+    let fd = match move fd_opt {
+        .Some(f) => f,
+        .None => fail Error.Config("TLS upgrade requires a raw TCP socket"),
+    }
+    let roots_res: Result<tls.TrustStore, tls.Error> = if ca_file.len() > 0 {
+        let pem_res = try { std.sys.Fs.read_regular_bounded(ca_file, 4 * 1024 * 1024)? }
+        match move pem_res {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail Error.Io("failed to read TLS CA file: ${std.text.show(e)}")
+            }
+            .Ok(pem) => {
+                let from_pem = try { tls.TrustStore.from_pem(pem.view_of())? }
+                match move from_pem {
+                    .Ok(r) => .Ok(r),
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail Error.Auth("invalid TLS CA bundle: ${std.text.show(e)}")
+                    }
+                }
+            }
+        }
+    } else {
+        let sys = try { tls.TrustStore.system()? }
+        match move sys {
+            .Ok(r) => .Ok(r),
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                fail Error.Io("failed to load system TLS roots: ${std.text.show(e)}")
+            }
+        }
+    }
+    let roots = match move roots_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Io("TLS roots unavailable: ${std.text.show(e)}")
+        }
+    }
+    let name = match try { tls.ServerName.parse(server_name)? } {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Config("invalid TLS server name: ${std.text.show(e)}")
+        }
+    }
+    let seed_vec = match try { std.sys.Random.bytes(32)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Io("failed to obtain TLS handshake entropy: ${std.text.show(e)}")
+        }
+    }
+    if seed_vec.len() < 32 {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Io("insufficient random bytes for TLS handshake")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0
+    while si < 32 {
+        seed[si] = seed_vec[si]
+        si = si + 1
+    }
+    let cfg = tls.ClientConfig { server_name: name, roots }
+    let hs_res = try { tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())? }
+    std.mem.volatile_zero(mut seed)
+    let hs0 = match move hs_res {
+        .Ok(h) => h,
+        .Err(e) => fail Error.Io("TLS handshake failed: ${std.text.show(e)}"),
+    }
+    let poll = match try { std.sys.Poll.open()? } {
+        .Ok(p) => p,
+        .Err(e) => {
+            hs0.close()
+            fail Error.Io(std.text.show(e))
+        }
+    }
+    let reg_res = try {
+        std.sys.Poll.register(
+            mut poll,
+            hs0.borrow_fd().raw_fd(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+    }
+    if reg_res is .Err(err) {
+        hs0.close()
+        trans_poll_close(mut poll)
+        fail Error.Io(std.text.show(err))
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let hs = hs0
+    loop {
+        if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
+            hs.close()
+            trans_poll_close(mut poll)
+            fail Error.Timeout("TLS handshake timed out")
+        }
+        let step_res = try { hs.advance()? }
+        match move step_res {
+            .Err(e) => {
+                trans_poll_close(mut poll)
+                fail Error.Io("TLS handshake failed: ${std.text.show(e)}")
+            }
+            .Ok(.Open { stream }) => {
+                trans_poll_close(mut poll)
+                raw_put_tls(mut t.raw, move stream)
+                return
+            }
+            .Ok(.Waiting { hs: next }) => {
+                let want_read = !next.wants_write()
+                let ready_res = try { trans_wait_fd(mut poll, mut events, next.borrow_fd().raw_fd(), want_read, deadline_ns)? }
+                match move ready_res {
+                    .Ok(true) => {
+                        hs = next
+                    }
+                    .Ok(false) => {
+                        next.close()
+                        trans_poll_close(mut poll)
+                        fail Error.Timeout("TLS handshake timed out")
+                    }
+                    .Err(e) => {
+                        next.close()
+                        trans_poll_close(mut poll)
+                        fail Error.Io(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bytes_starts_with(buf: [u8], prefix: [u8]) -> bool {
+    if buf.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if buf[i] != prefix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Performs the RFC 6455 client HTTP upgrade over the current (TCP or TLS) transport.
+pub fn Transport.upgrade_ws(
+    mut t: Transport,
+    host_header: str,
+    deadline_ns: u64,
+) -> () needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if t.ws is .Some(_) {
+        return
+    }
+    let key_vec = match try { std.sys.Random.bytes(16)? } {
+        .Ok(v) => v,
+        .Err(e) => fail Error.Io("failed to obtain WebSocket handshake entropy: ${std.text.show(e)}"),
+    }
+    if key_vec.len() < 16 {
+        fail Error.Io("insufficient random bytes for WebSocket key")
+    }
+    let key_bytes: [u8; 16] = [0u8; 16]
+    let ki: u64 = 0
+    while ki < 16 {
+        key_bytes[ki] = key_vec[ki]
+        ki = ki + 1
+    }
+    let key = base64_encode(key_bytes[0..16])
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_str("GET / HTTP/1.1\r\nHost: ")
+    req.push_str(host_header)
+    req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    req.push_str(key)
+    req.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+    let poll = match try { std.sys.Poll.open()? } {
+        .Ok(p) => p,
+        .Err(e) => fail Error.Io(std.text.show(e)),
+    }
+    let reg_res = try {
+        std.sys.Poll.register(
+            mut poll,
+            raw_fd(t.raw),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+    }
+    if reg_res is .Err(err) {
+        trans_poll_close(mut poll)
+        fail Error.Io(std.text.show(err))
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    // Send request.
+    let sent: u64 = 0
+    while sent < req.len() {
+        match raw_try_send_from(mut t.raw, req, sent)? {
+            .Wrote(n) => sent = sent + n,
+            .Interrupted => (),
+            .WouldBlock => {
+                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), false, deadline_ns)? }
+                match move w {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Timeout("WebSocket upgrade timed out")
+                    }
+                    .Err(e) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Io(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+    // Drain any queued TLS ciphertext carrying the request.
+    while raw_wants_flush(t.raw) {
+        match raw_try_flush(mut t.raw)? {
+            .Done => break,
+            .Pending => {
+                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), false, deadline_ns)? }
+                match move w {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Timeout("WebSocket upgrade timed out")
+                    }
+                    .Err(e) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Io(std.text.show(e))
+                    }
+                }
+            }
+        }
+    }
+    // Read response headers.
+    let resp = std.bytes.Bytes.with_capacity(512)
+    let header_end: Option<u64> = .None
+    while true {
+        let b = resp.view_of()
+        let at = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+        if at < b.len() {
+            header_end = .Some(at + 4)
+            break
+        }
+        if resp.len() > 65536 {
+            trans_poll_close(mut poll)
+            fail Error.Protocol("WebSocket upgrade response headers too large")
+        }
+        match raw_try_recv(mut t.raw, mut resp, 65536)? {
+            .Data(_) => (),
+            .Interrupted => (),
+            .WouldBlock => {
+                let w = try { trans_wait_fd(mut poll, mut events, raw_fd(t.raw), true, deadline_ns)? }
+                match move w {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Timeout("WebSocket upgrade timed out")
+                    }
+                    .Err(e) => {
+                        trans_poll_close(mut poll)
+                        fail Error.Io(std.text.show(e))
+                    }
+                }
+            }
+            .Eof => {
+                trans_poll_close(mut poll)
+                fail Error.Closed
+            }
+        }
+    }
+    let end_opt = header_end
+    let end = match end_opt {
+        .Some(v) => v,
+        .None => {
+            trans_poll_close(mut poll)
+            fail Error.Protocol("WebSocket upgrade response incomplete")
+        }
+    }
+    let resp_bytes = resp.view_of()
+    if !bytes_starts_with(resp_bytes, b"HTTP/1.1 101") {
+        trans_poll_close(mut poll)
+        fail Error.Protocol("WebSocket upgrade rejected")
+    }
+    let key_guid = std.text.concat(key, WS_GUID)
+    let key_guid_bytes: [u8] = key_guid
+    let digest = std.crypto.sha1(key_guid_bytes)
+    let expected_accept = base64_encode(digest[0..20])
+    let expected_bytes: [u8] = expected_accept
+    let accept_at = std.bytes.find(resp_bytes, 0, end, expected_bytes)
+    if accept_at >= end {
+        trans_poll_close(mut poll)
+        fail Error.Protocol("WebSocket accept key mismatch")
+    }
+    // Preserve any frame bytes coalesced after the HTTP headers.
+    let leftover = std.bytes.Bytes.with_capacity(resp.len() - end)
+    if resp.len() > end {
+        leftover.push_bytes(resp.view_of()[end..resp.len()])
+    }
+    resp.consume(end)
+    let rng_vec = match try { std.sys.Random.bytes(8)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            trans_poll_close(mut poll)
+            fail Error.Io("failed to seed WebSocket mask RNG: ${std.text.show(e)}")
+        }
+    }
+    let rng: u64 = 0
+    let ri: u64 = 0
+    while ri < rng_vec.len() && ri < 8 {
+        rng = (rng << 8) | rng_vec[ri].to_u64()
+        ri = ri + 1
+    }
+    trans_poll_close(mut poll)
+    t.ws = .Some(WsState {
+        rx: leftover,
+        out: std.bytes.Bytes.with_capacity(1024),
+        out_pos: 0,
+        out_app_len: 0,
+        ctrl: std.bytes.Bytes.with_capacity(128),
+        ctrl_pos: 0,
+        rng,
+        peer_closed: false,
+    })
+}
+
+pub fn Transport.try_flush(mut t: Transport) -> FlushStep needs { std.sys.Net, tls.Tls } fails { Error } {
+    let ws_opt = std.mem.replace(mut t.ws, .None)
+    match move ws_opt {
+        .None => raw_try_flush(mut t.raw)?,
+        .Some(w2) => {
+            let step = ws_try_flush(mut t.raw, mut w2)?
+            t.ws = .Some(w2)
+            step
+        }
+    }
+}

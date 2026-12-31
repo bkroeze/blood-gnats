@@ -1,0 +1,7 @@
+Package {
+    name: "gnats_cli"
+    version: "0.1.0"
+    entry: "gnats_cli.main"
+    caps: [.Net, .Clock, .Random, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    test_caps: [.Net, .Clock, .Random, .Env, .Fs, .Process, .Scheduler, .Stdio]
+}

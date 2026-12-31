@@ -1,0 +1,11 @@
+namespace gnats_cli
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("gnats: scaffold")
+    }
+}
+
+test "main exists" {
+    assert true
+}

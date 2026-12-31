@@ -1,0 +1,1016 @@
+/// Linear NATS connection: handshake, coalesced writes, incremental reads, dispatch, close.
+namespace gnats
+
+pub const MUX_SID: u64 = 1
+pub const GNATS_VERSION: str = "0.1.0"
+
+/// Server INFO payload fields needed by the client.
+pub struct ServerInfo {
+    pub server_id: str,
+    pub server_name: str,
+    pub version: str,
+    pub go: str,
+    pub host: str,
+    pub port: u16,
+    pub proto: u8,
+    pub max_payload: u64,
+    pub client_id: u64,
+    pub auth_required: bool,
+    pub tls_required: bool,
+    pub headers: bool,
+    pub connect_urls: Vec<str>,
+    pub nonce: str,
+}
+
+pub fn ServerInfo.empty() -> ServerInfo {
+    ServerInfo {
+        server_id: "",
+        server_name: "",
+        version: "",
+        go: "",
+        host: "",
+        port: 0,
+        proto: 0,
+        max_payload: 1048576,
+        client_id: 0,
+        auth_required: false,
+        tls_required: false,
+        headers: true,
+        connect_urls: [],
+        nonce: "",
+    }
+}
+
+pub linear struct Conn {
+    priv transport: Transport,
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv tx_pos: u64,
+    priv tx_control: bool,
+    priv opts: Options,
+    priv servers: Vec<ServerUrl>,
+    priv server_idx: u64,
+    priv nuid: Nuid,
+    priv inbox_prefix: str,
+    priv inbox: std.sync.Channel<Msg>,
+    priv inbox_seq: u64,
+    priv subs: Vec<SubEntry>,
+    priv next_sid: u64,
+    priv max_payload: u64,
+    priv info: ServerInfo,
+    priv info_received: bool,
+    priv connected: bool,
+    priv pongs_received: u64,
+    priv dropped: u64,
+    priv reconnects: u64,
+    priv reconnect_attempts: u64,
+    priv pings_out: u64,
+    priv last_ping_ns: u64,
+    priv retry_pending: std.bytes.Bytes,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadOutcome {
+    Data(u64),
+    Timeout,
+    Eof,
+}
+
+priv fn deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 {
+        std.u64.MAX
+    } else {
+        std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+    }
+}
+
+priv fn deadline_after_ns(ns: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), ns)
+}
+
+priv fn frame_slice_str(buf: [u8], from: u64, to: u64) -> str fails { Error } {
+    match try { std.text.from_utf8_slice(buf[from..to])? } {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Protocol("invalid UTF-8 in server frame"),
+    }
+}
+
+priv fn err_text(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len() >= 2 && b[0] == 39 && b[b.len() - 1] == 39 {
+        return raw[1..b.len() - 1].clone()
+    }
+    raw.clone()
+}
+
+priv fn parse_server_info(json: str) -> ServerInfo fails { Error } {
+    let bytes: [u8] = json
+    let cur = std.json.Cursor.new(bytes)
+    let urls: Vec<str> = []
+    let info: ServerInfo = try {
+        let max_payload = cur.u64_or("max_payload", 1048576)?
+        let port = cur.u64_or("port", 0)?
+        let proto = cur.u64_or("proto", 0)?
+        let conn_urls = cur.opt_field("connect_urls")?
+        if conn_urls is .Some(bound) {
+            let arr = bound
+            while true {
+                let next = arr.next_elem()?
+                match next {
+                    .Some(elem) => urls.push(elem.as_str()?),
+                    .None => break,
+                }
+            }
+        }
+        ServerInfo {
+            server_id: cur.str_or("server_id", "")?,
+            server_name: cur.str_or("server_name", "")?,
+            version: cur.str_or("version", "")?,
+            go: cur.str_or("go", "")?,
+            host: cur.str_or("host", "")?,
+            port: if port > 65535 { 0 } else { port.to_u16() },
+            proto: if proto > 255 { 0 } else { proto.to_u8() },
+            max_payload,
+            client_id: cur.u64_or("client_id", 0)?,
+            auth_required: cur.bool_or("auth_required", false)?,
+            tls_required: cur.bool_or("tls_required", false)?,
+            headers: cur.bool_or("headers", true)?,
+            connect_urls: move urls,
+            nonce: cur.str_or("nonce", "")?,
+        }
+    } catch {
+        err => fail Error.Protocol("bad server INFO JSON: ${std.text.show(err)}")
+    }
+    info
+}
+
+/// True when the poller reports readiness for `want_read` (or writability) before `deadline_ns`.
+/// Returns false on timeout.
+priv fn wait_ready(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want_read: bool,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    while true {
+        let timeout: Option<u64> = if deadline_ns == std.u64.MAX {
+            .None
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return false
+            }
+            .Some(deadline_ns - now)
+        }
+        events.clear()
+        let waited: Option<u64> = try {
+            .Some(std.sys.Poll.wait(mut poll, mut events, timeout)?)
+        } catch {
+            err => {
+                if err.is_interrupted() { .None } else { fail Error.Io(std.text.show(err)) }
+            }
+        }
+        let ready = match waited {
+            .Some(n) => n,
+            .None => continue,
+        }
+        if ready == 0 {
+            return false
+        }
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.error || ev.hangup {
+                if want_read {
+                    return true
+                }
+                fail Error.Closed
+            }
+            if want_read && ev.readable {
+                return true
+            }
+            if !want_read && ev.writable {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn conn_tls_server_name(c: Conn) -> str {
+    if c.opts.tls_server_name.len() > 0 {
+        return c.opts.tls_server_name.clone()
+    }
+    c.servers[c.server_idx].host.clone()
+}
+
+priv fn conn_ws_host_header(c: Conn) -> str {
+    let u = c.servers[c.server_idx]
+    "${u.host}:${u.port}"
+}
+
+priv fn drain_transport(mut c: Conn, deadline_ns: u64) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        match Transport.try_flush(mut c.transport)? {
+            .Done => return,
+            .Pending => {
+                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                    fail Error.Timeout("transport flush timed out")
+                }
+            }
+        }
+    }
+}
+
+priv fn read_some_raw(mut c: Conn, deadline_ns: u64) -> ReadOutcome needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        match c.transport.try_recv(mut c.rx, 65536)? {
+            .Data(n) => return .Data(n),
+            .Eof => return .Eof,
+            .Interrupted => (),
+            .WouldBlock => {
+                if !wait_ready(mut c.poll, mut c.events, true, deadline_ns)? {
+                    return .Timeout
+                }
+            }
+        }
+    }
+    .Timeout
+}
+
+priv fn write_pending_raw(mut c: Conn, deadline_ns: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.tx_pos >= c.tx.len() {
+        if c.tx.len() > 0 {
+            c.tx.clear()
+        }
+        c.tx_pos = 0
+        drain_transport(mut c, deadline_ns)?
+        return
+    }
+    while c.tx_pos < c.tx.len() {
+        match c.transport.try_send_from(c.tx, c.tx_pos)? {
+            .Wrote(n) => c.tx_pos = c.tx_pos + n,
+            .Interrupted => (),
+            .WouldBlock => {
+                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                    fail Error.Timeout("write timed out")
+                }
+            }
+        }
+    }
+    c.tx.clear()
+    c.tx_pos = 0
+    drain_transport(mut c, deadline_ns)?
+}
+
+priv fn write_buffer_raw(mut c: Conn, mut buf: std.bytes.Bytes, deadline_ns: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    if buf.len() == 0 {
+        drain_transport(mut c, deadline_ns)?
+        return
+    }
+    let pos: u64 = 0
+    while pos < buf.len() {
+        match c.transport.try_send_from(buf, pos)? {
+            .Wrote(n) => pos = pos + n,
+            .Interrupted => (),
+            .WouldBlock => {
+                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                    fail Error.Timeout("write timed out")
+                }
+            }
+        }
+    }
+    buf.clear()
+    drain_transport(mut c, deadline_ns)?
+}
+
+priv fn flush_control_raw(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.tx_control {
+        write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+        c.tx_control = false
+    }
+}
+
+priv fn can_reconnect(c: Conn, e: Error) -> bool {
+    if !c.opts.reconnect || !c.connected {
+        return false
+    }
+    if e is Error.Closed {
+        return true
+    }
+    if e is Error.Io(_) {
+        return true
+    }
+    false
+}
+
+priv fn conn_reconnect(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.opts.reconnect {
+        fail Error.Closed
+    }
+    let max_attempts = c.opts.max_reconnect
+    let attempt: u64 = 0
+    while true {
+        if max_attempts > 0 && attempt >= max_attempts {
+            fail Error.ReconnectExhausted
+        }
+        attempt = attempt + 1
+        c.reconnect_attempts = attempt
+        c.connected = false
+        c.rx.clear()
+        c.info_received = false
+        c.pongs_received = 0
+        c.pings_out = 0
+        c.tx_pos = 0
+        c.tx_control = false
+        if c.opts.reconnect_wait_ms > 0 {
+            let base = c.opts.reconnect_wait_ms
+            let span = base / 4 + 1
+            let jitter = std.rand.splitmix_mix(std.u64.saturating_mul(attempt, 0x9e3779b97f4a7c15u64)) % span
+            let wait_ms = base + jitter
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+        if c.servers.len() > 0 {
+            c.server_idx = (c.server_idx + 1) % c.servers.len()
+        }
+        let deadline = deadline_after_ms(c.opts.connect_timeout_ms)
+        let dial: Result<Transport, Error> = try { Transport.dial(c.servers[c.server_idx].host, c.servers[c.server_idx].port, deadline)? }
+        match move dial {
+            .Err(_) => (),
+            .Ok(new_tr) => {
+                let old_tr = std.mem.replace(mut c.transport, new_tr)
+                let old_fd = Transport.raw_fd(old_tr)
+                std.sys.Poll.deregister(mut c.poll, old_fd) ?? ()
+                Transport.close(move old_tr)
+                let new_fd = Transport.raw_fd(c.transport)
+                let reg: Result<(), std.sys.IoError> = try {
+                    std.sys.Poll.register(
+                        mut c.poll,
+                        new_fd,
+                        std.sys.Token { raw: 1 },
+                        std.sys.Interest.of(.Readable).with(.Writable),
+                    )?
+                }
+                match move reg {
+                    .Err(_) => (),
+                    .Ok(_) => {
+                        let nb: Result<(), Error> = try { Transport.set_nonblocking(c.transport)? }
+                        match move nb {
+                            .Err(_) => (),
+                            .Ok(_) => {
+                                let hs: Result<(), Error> = try { handshake(mut c)? }
+                                match move hs {
+                                    .Err(_) => (),
+                                    .Ok(_) => {
+                                        if c.tx.len() == 0 && c.retry_pending.len() > 0 {
+                                            c.tx.push_bytes(c.retry_pending.view_of())
+                                            c.tx_pos = 0
+                                            let fl: Result<(), Error> = try { write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))? }
+                                            match move fl {
+                                                .Ok(_) => {
+                                                    c.retry_pending.clear()
+                                                    c.reconnects = c.reconnects + 1
+                                                    c.reconnect_attempts = 0
+                                                    return
+                                                }
+                                                .Err(_) => {
+                                                    c.connected = false
+                                                }
+                                            }
+                                        } else {
+                                            c.retry_pending.clear()
+                                            c.reconnects = c.reconnects + 1
+                                            c.reconnect_attempts = 0
+                                            return
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn write_pending(mut c: Conn, deadline_ns: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.tx.len() == 0 {
+        c.tx_pos = 0
+        return
+    }
+    let res: Result<(), Error> = try { write_pending_raw(mut c, deadline_ns)? }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => {
+            if can_reconnect(c, e) {
+                conn_reconnect(mut c)?
+                if c.tx.len() > 0 {
+                    write_pending_raw(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+                }
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+priv fn read_some(mut c: Conn, deadline_ns: u64) -> ReadOutcome needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let res: Result<ReadOutcome, Error> = try { read_some_raw(mut c, deadline_ns)? }
+    match res {
+        .Ok(out) => {
+            if out is .Eof {
+                if c.opts.reconnect && c.connected {
+                    conn_reconnect(mut c)?
+                    return .Data(0)
+                }
+            }
+            out
+        }
+        .Err(e) => {
+            if can_reconnect(c, e) {
+                conn_reconnect(mut c)?
+                return .Data(0)
+            }
+            fail e
+        }
+    }
+}
+
+priv fn flush_control(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.tx_control {
+        write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+        c.tx_control = false
+    }
+}
+
+priv fn check_ping(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.opts.ping_interval_ms == 0 {
+        return
+    }
+    let interval_ns = std.u64.saturating_mul(c.opts.ping_interval_ms, 1_000_000)
+    let now = std.sys.Clock.now()
+    if now >= std.u64.saturating_add(c.last_ping_ns, interval_ns) {
+        encode_ping(mut c.tx)
+        c.last_ping_ns = now
+        c.pings_out = c.pings_out + 1
+        write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+        if c.opts.max_pings_out > 0 && c.pings_out > c.opts.max_pings_out {
+            conn_reconnect(mut c)?
+        }
+    }
+}
+
+priv fn merge_discovered_urls(mut servers: Vec<ServerUrl>, urls: Vec<str>) {
+    for i in 0..urls.len() {
+        let u = urls[i]
+        let parsed: Result<ServerUrl, Error> = try { parse_server_url(u)? }
+        match move parsed {
+            .Ok(su) => {
+                let exists: bool = false
+                let j: u64 = 0
+                while j < servers.len() {
+                    if servers[j].host == su.host && servers[j].port == su.port {
+                        exists = true
+                        break
+                    }
+                    j = j + 1
+                }
+                if !exists {
+                    servers.push(su)
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn apply_info(mut c: Conn, move info: ServerInfo) {
+    if info.max_payload > 0 {
+        c.max_payload = info.max_payload
+    }
+    c.info_received = true
+    merge_discovered_urls(mut c.servers, info.connect_urls)
+    c.info = move info
+}
+
+priv fn conn_deliver(mut c: Conn, sid: u64, move msg: Msg) {
+    if sid == MUX_SID {
+        match c.inbox.try_send(move msg) {
+            .Ok(_) => (),
+            .Err(.Full { .. }) => c.dropped = c.dropped + 1,
+            .Err(.Closed { .. }) => (),
+        }
+        return
+    }
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < c.subs.len() {
+        if c.subs[i].sid == sid {
+            idx = .Some(i)
+            break
+        }
+        i = i + 1
+    }
+    if idx is .Some(at) {
+        let res = c.subs[at].sink.try_send(move msg)
+        match res {
+            .Ok(_) => {
+                c.subs[at].delivered = c.subs[at].delivered + 1
+                if c.subs[at].max_msgs > 0 && c.subs[at].delivered >= c.subs[at].max_msgs {
+                    conn_remove_sub_at(mut c, at)
+                }
+            }
+            .Err(.Full { .. }) => {
+                c.dropped = c.dropped + 1
+            }
+            .Err(.Closed { .. }) => {
+                conn_remove_sub_at(mut c, at)
+            }
+        }
+    }
+}
+
+priv fn drain_rx(mut c: Conn) -> u64 needs { std.sys.Clock } fails { Error } {
+    let count: u64 = 0
+    while c.rx.len() > 0 {
+        let res = parse_frame(c.rx.view_of(), c.max_payload)
+        match res {
+            .NeedMore => break,
+            .Malformed(e) => {
+                fail Error.Protocol("malformed server frame: ${std.text.show(e)}")
+            }
+            .Frame(f) => {
+                let total = f.total
+                let kind = f.kind
+                if kind is .Ping {
+                    encode_pong(mut c.tx)
+                    c.tx_control = true
+                    c.rx.consume(total)
+                    count = count + 1
+                } else if kind is .Pong {
+                    c.pongs_received = c.pongs_received + 1
+                    c.pings_out = 0
+                    c.last_ping_ns = std.sys.Clock.now()
+                    c.rx.consume(total)
+                    count = count + 1
+                } else if kind is .Ok {
+                    c.rx.consume(total)
+                    count = count + 1
+                } else if kind is .Err {
+                    let raw = frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
+                    let msg = err_text(raw)
+                    c.rx.consume(total)
+                    fail Error.Server(msg)
+                } else if kind is .Info {
+                    let json = frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
+                    c.rx.consume(total)
+                    let info = parse_server_info(json)?
+                    apply_info(mut c, move info)
+                    count = count + 1
+                } else {
+                    // MSG or HMSG
+                    let buf = c.rx.view_of()
+                    let subject = frame_slice_str(buf, f.subject_from, f.subject_to)?
+                    let reply = if f.has_reply {
+                        frame_slice_str(buf, f.reply_from, f.reply_to)?
+                    } else {
+                        ""
+                    }
+                    let payload = buf[f.payload_from..f.payload_to].to_vec()
+                    let headers = Headers.new()
+                    let status_code: u16 = 0
+                    let status_desc: str = ""
+                    if f.has_headers {
+                        let parsed: ParsedHeaders = try {
+                            parse_headers(buf[f.headers_from..f.headers_to])?
+                        } catch {
+                            herr => fail Error.Protocol("malformed NATS headers: ${std.text.show(herr)}")
+                        }
+                        headers = move parsed.headers
+                        status_code = parsed.status_code
+                        status_desc = move parsed.status_desc
+                    }
+                    let msg = Msg { subject, reply, payload, headers, status_code, status_desc }
+                    let sid = f.sid
+                    c.rx.consume(total)
+                    conn_deliver(mut c, sid, move msg)
+                    count = count + 1
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn handshake(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let deadline = deadline_after_ms(c.opts.connect_timeout_ms)
+    let scheme = c.servers[c.server_idx].scheme.clone()
+    if scheme == "wss" && !Transport.is_tls(c.transport) {
+        let sni = conn_tls_server_name(c)
+        let ca = c.opts.tls_ca_file.clone()
+        Transport.upgrade_tls(mut c.transport, sni, ca, deadline)?
+    }
+    if (scheme == "ws" || scheme == "wss") && !Transport.is_ws(c.transport) {
+        let host_hdr = conn_ws_host_header(c)
+        Transport.upgrade_ws(mut c.transport, host_hdr, deadline)?
+    }
+    while !c.info_received {
+        match read_some_raw(mut c, deadline)? {
+            .Data(_) => {
+                let _ = drain_rx(mut c)?
+            }
+            .Timeout => fail Error.Timeout("connect timed out waiting for INFO")
+            .Eof => fail Error.Closed
+        }
+    }
+    if (c.info.tls_required || scheme == "tls") && !Transport.is_tls(c.transport) {
+        let sni = conn_tls_server_name(c)
+        let ca = c.opts.tls_ca_file.clone()
+        Transport.upgrade_tls(mut c.transport, sni, ca, deadline)?
+    }
+    if c.info.max_payload > 0 {
+        c.max_payload = c.info.max_payload
+    }
+    if c.opts.nkey_seed.len() > 0 && c.info.nonce.len() == 0 {
+        fail Error.Auth("server did not provide an authentication nonce")
+    }
+    let connect_json = build_connect_json_auth(c.opts, c.servers[c.server_idx], c.info.headers, c.info.nonce)?
+    let mux = std.text.concat(c.inbox_prefix, ".*")
+    let hs = std.bytes.Bytes.with_capacity(512)
+    encode_connect(mut hs, connect_json)
+    encode_sub(mut hs, mux, "", MUX_SID)
+    for i in 0..c.subs.len() {
+        encode_sub(mut hs, c.subs[i].subject, c.subs[i].queue, c.subs[i].sid)
+        if c.subs[i].max_msgs > 0 {
+            let delivered = c.subs[i].delivered
+            if delivered < c.subs[i].max_msgs {
+                encode_unsub(mut hs, c.subs[i].sid, .Some(c.subs[i].max_msgs - delivered))
+            }
+        }
+    }
+    encode_ping(mut hs)
+    write_buffer_raw(mut c, mut hs, deadline_after_ms(c.opts.write_timeout_ms))?
+    let target = c.pongs_received + 1
+    while c.pongs_received < target {
+        match read_some_raw(mut c, deadline)? {
+            .Data(_) => (),
+            .Timeout => fail Error.Timeout("connect timed out waiting for PONG"),
+            .Eof => fail Error.Closed,
+        }
+        let _ = drain_rx(mut c)?
+        flush_control_raw(mut c)?
+    }
+    flush_control_raw(mut c)?
+    c.last_ping_ns = std.sys.Clock.now()
+    c.pings_out = 0
+    c.connected = true
+}
+
+priv fn dial_any(servers: Vec<ServerUrl>, opts: Options) -> (Transport, u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { Error } {
+    let last_text: str = "no servers available"
+    let i: u64 = 0
+    while i < servers.len() {
+        let deadline = deadline_after_ms(opts.connect_timeout_ms)
+        let res: Result<Transport, Error> = try { Transport.dial(servers[i].host, servers[i].port, deadline)? }
+        match move res {
+            .Ok(t) => return (t, i),
+            .Err(e) => last_text = std.text.show(e),
+        }
+        i = i + 1
+    }
+    fail Error.Io(last_text)
+}
+
+/// Connects to a NATS server (or tries the URLs in `url` / `opts.servers` in order).
+pub fn connect(
+    url: str,
+    opts: Options,
+) -> Conn needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let effective = Options.copy_of(opts)
+    if effective.creds_file.len() > 0 {
+        let creds = load_creds(effective.creds_file)?
+        effective = Options {
+            nkey_seed: creds.seed.clone(),
+            jwt: creds.jwt.clone(),
+            ..effective
+        }
+    }
+    let servers = resolve_servers(url, effective)?
+    let nuid = match try { Nuid.new()? } {
+        .Ok(n) => n,
+        .Err(_) => fail Error.Io("failed to generate NUID"),
+    }
+    let inbox_opt: Option<str> = try { nuid.next_str()? }
+    let inbox_id = match inbox_opt {
+        .Some(s) => s,
+        .None => fail Error.Io("failed to generate NUID"),
+    }
+    let inbox_prefix = std.text.concat("_INBOX.", inbox_id)
+    let (transport, server_idx) = dial_any(servers, effective)?
+    let poll = match try { std.sys.Poll.open()? } {
+        .Ok(p) => p,
+        .Err(err) => {
+            Transport.close(move transport)
+            fail Error.Io(std.text.show(err))
+        }
+    }
+    let reg: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register(
+            mut poll,
+            transport.raw_fd(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+    }
+    if reg is .Err(err) {
+        std.sys.Poll.close(mut poll) ?? ()
+        Transport.close(move transport)
+        fail Error.Io(std.text.show(err))
+    }
+    match try { Transport.set_nonblocking(transport)? } {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            Transport.close(move transport)
+            fail err
+        }
+    }
+    let inbox_cap = opts.sub_channel_cap
+    let c = Conn {
+        transport,
+        poll,
+        events: [],
+        rx: std.bytes.Bytes.with_capacity(8192),
+        tx: std.bytes.Bytes.with_capacity(4096),
+        tx_pos: 0,
+        tx_control: false,
+        opts: Options.copy_of(effective),
+        servers,
+        server_idx,
+        nuid,
+        inbox_prefix,
+        inbox: std.sync.Channel.new<Msg>(inbox_cap),
+        inbox_seq: 0,
+        subs: [],
+        next_sid: 2,
+        max_payload: 1048576,
+        info: ServerInfo.empty(),
+        info_received: false,
+        connected: false,
+        pongs_received: 0,
+        dropped: 0,
+        reconnects: 0,
+        reconnect_attempts: 0,
+        pings_out: 0,
+        last_ping_ns: 0,
+        retry_pending: std.bytes.Bytes.with_capacity(4096),
+    }
+    let outcome = try { handshake(mut c)? }
+    match outcome {
+        .Ok(_) => c,
+        .Err(err) => {
+            Conn.close(move c)
+            fail err
+        }
+    }
+}
+
+pub fn Conn.is_connected(c: Conn) -> bool {
+    c.connected
+}
+
+pub fn Conn.dropped_messages(c: Conn) -> u64 {
+    c.dropped
+}
+
+pub fn Conn.pongs_received(c: Conn) -> u64 {
+    c.pongs_received
+}
+
+pub fn Conn.reconnects(c: Conn) -> u64 {
+    c.reconnects
+}
+
+pub fn Conn.server_count(c: Conn) -> u64 {
+    c.servers.len()
+}
+
+pub fn Conn.max_payload(c: Conn) -> u64 {
+    c.max_payload
+}
+
+pub fn Conn.server_id(c: Conn) -> str {
+    c.info.server_id.clone()
+}
+
+pub fn Conn.headers_supported(c: Conn) -> bool {
+    c.info.headers
+}
+
+pub fn Conn.connect_urls(c: Conn) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in c.info.connect_urls {
+        out.push(u.clone())
+    }
+    out
+}
+
+pub fn Conn.current_server_url(c: Conn) -> str {
+    let u = c.servers[c.server_idx]
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(u.scheme)
+    out.push_str("://")
+    out.push_str(u.host)
+    out.push_byte(58)
+    out.push_u64(u.port.to_u64())
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Writes buffered commands to the socket without a PING/PONG round trip.
+pub fn Conn.flush_pending(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.connected {
+        fail Error.Closed
+    }
+    write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+}
+
+/// Writes buffered commands, sends PING, and waits for PONG.
+pub fn Conn.flush(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.connected {
+        fail Error.Closed
+    }
+    encode_ping(mut c.tx)
+    let target = c.pongs_received + 1
+    c.retry_pending.clear()
+    c.retry_pending.push_bytes(c.tx.view_of())
+    write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    let deadline = deadline_after_ms(c.opts.flush_timeout_ms)
+    while c.pongs_received < target {
+        match read_some(mut c, deadline)? {
+            .Data(_) => (),
+            .Timeout => {
+                c.retry_pending.clear()
+                fail Error.Timeout("flush timed out awaiting PONG")
+            }
+            .Eof => {
+                c.retry_pending.clear()
+                fail Error.Closed
+            }
+        }
+        let _ = drain_rx(mut c)?
+        flush_control(mut c)?
+    }
+    flush_control(mut c)?
+    c.retry_pending.clear()
+}
+
+/// Reads and dispatches frames that arrive within `timeout_ns` (`.None` waits indefinitely).
+/// Returns the number of frames processed; 0 on timeout.
+pub fn Conn.poll(
+    mut c: Conn,
+    timeout_ns: Option<u64>,
+) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.connected {
+        fail Error.Closed
+    }
+    let count = drain_rx(mut c)?
+    flush_control(mut c)?
+    check_ping(mut c)?
+    if count > 0 {
+        return count
+    }
+    if timeout_ns is .Some(t) {
+        if t == 0 {
+            return 0
+        }
+    }
+    let deadline: u64 = match timeout_ns {
+        .Some(t) => deadline_after_ns(t),
+        .None => std.u64.MAX,
+    }
+    while true {
+        match read_some(mut c, deadline)? {
+            .Data(_) => {
+                count = count + drain_rx(mut c)?
+                if count > 0 {
+                    flush_control(mut c)?
+                    return count
+                }
+            }
+            .Timeout => return 0,
+            .Eof => fail Error.Closed,
+        }
+    }
+    0
+}
+
+priv fn conn_publish_impl(
+    mut c: Conn,
+    subject: str,
+    reply: str,
+    headers: Headers,
+    payload: [u8],
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.connected {
+        fail Error.Closed
+    }
+    if !valid_pub_subject(subject) {
+        fail Error.InvalidSubject(subject.clone())
+    }
+    if reply.len() > 0 && !valid_pub_subject(reply) {
+        fail Error.InvalidSubject(reply.clone())
+    }
+    if payload.len() > c.max_payload {
+        fail Error.PayloadTooLarge
+    }
+    if headers.is_empty() {
+        encode_pub(mut c.tx, subject, reply, payload)
+    } else {
+        let hdr = std.bytes.Bytes.with_capacity(64)
+        headers.encode(mut hdr, 0, "")
+        let total_len = hdr.len() + payload.len()
+        if total_len > c.max_payload {
+            fail Error.PayloadTooLarge
+        }
+        encode_hpub(mut c.tx, subject, reply, hdr.view_of(), payload)
+    }
+    if c.opts.auto_flush_bytes > 0 && c.tx.len() >= c.opts.auto_flush_bytes {
+        write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    }
+}
+
+pub fn Conn.publish(
+    mut c: Conn,
+    subject: str,
+    payload: [u8],
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_publish_impl(mut c, subject, "", Headers.new(), payload)?
+}
+
+pub fn Conn.publish_msg(
+    mut c: Conn,
+    move msg: OutgoingMsg,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let OutgoingMsg { subject, reply, headers, payload } = move msg
+    conn_publish_impl(mut c, subject, reply, headers, payload)?
+}
+
+/// Gracefully drains: flushes buffered commands, unsubscribes all subscriptions, waits for
+/// the server's PONG, then closes. Subscription channels remain readable for already-delivered
+/// messages until the receiver is closed.
+pub fn Conn.drain(move c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let conn = c
+    if conn.connected {
+        for i in 0..conn.subs.len() {
+            encode_unsub(mut conn.tx, conn.subs[i].sid, .None)
+        }
+        encode_ping(mut conn.tx)
+        let target = conn.pongs_received + 1
+        let wrote: Result<(), Error> = try { write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))? }
+        match move wrote {
+            .Ok(_) => {
+                let deadline = deadline_after_ms(conn.opts.flush_timeout_ms)
+                while conn.pongs_received < target {
+                    let r: Result<ReadOutcome, Error> = try { read_some_raw(mut conn, deadline)? }
+                    match move r {
+                        .Ok(.Data(_)) => {
+                            let d: Result<u64, Error> = try { drain_rx(mut conn)? }
+                            match move d {
+                                .Ok(_) => (),
+                                .Err(_) => (),
+                            }
+                            if conn.tx_control {
+                                let w: Result<(), Error> = try { write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))? }
+                                match move w {
+                                    .Ok(_) => (),
+                                    .Err(_) => (),
+                                }
+                                conn.tx_control = false
+                            }
+                        }
+                        .Ok(.Timeout) => break,
+                        .Ok(.Eof) => break,
+                        .Err(_) => break,
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    Conn.close(move conn)
+}
+
+/// Closes the connection, releasing subscriptions, socket, poller, and inbox channel.
+pub fn Conn.close(move c: Conn) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let Conn { transport, poll, subs, inbox, .. } = move c
+    conn_release_subs(move subs)
+    std.sync.Channel.close(inbox)
+    std.sync.Channel.release(move inbox)
+    std.sys.Poll.close(mut poll) ?? ()
+    Transport.close(move transport)
+}

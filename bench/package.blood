@@ -1,0 +1,6 @@
+Package {
+    name: "bench"
+    version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Env, .Fs, .Scheduler]
+    test_caps: [.Net, .Clock, .Random, .Env, .Fs, .Process, .Scheduler]
+}

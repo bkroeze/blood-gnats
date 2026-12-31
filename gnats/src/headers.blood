@@ -1,0 +1,295 @@
+/// `NATS/1.0` header block codec, status line support, and multi-value header storage.
+namespace gnats
+
+pub const HEADER_VERSION: str = "NATS/1.0"
+
+pub const STATUS_NO_RESPONDERS: u16 = 503
+pub const STATUS_TIMEOUT: u16 = 408
+pub const STATUS_AUTHORIZATION_VIOLATION: u16 = 403
+pub const STATUS_CONTROL_MESSAGE_START: u16 = 409
+pub const STATUS_CONTROL_MESSAGE_STATUS: u16 = 100
+pub const STATUS_MSG_NOT_FOUND: u16 = 404
+
+@derive(Copy, Eq, Show)
+pub enum HeaderError {
+    MissingVersion,
+    MissingEnd,
+    MalformedLine,
+    BadStatus,
+    InvalidUtf8,
+}
+
+/// Ordered multi-value header map. Keys compare ASCII case-insensitively.
+pub struct Headers {
+    entries: Vec<(str, str)>,
+}
+
+pub struct ParsedHeaders {
+    pub headers: Headers
+    pub status_code: u16
+    pub status_desc: str,
+}
+
+pub fn Headers.new() -> Headers {
+    Headers { entries: [] }
+}
+
+pub fn Headers.len(h: Headers) -> u64 {
+    h.entries.len()
+}
+
+pub fn Headers.is_empty(h: Headers) -> bool {
+    h.entries.len() == 0
+}
+
+pub fn eq_header_key(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < ab.len() {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn Headers.get(h: Headers, key: str) -> Option<str> {
+    for kv in h.entries {
+        if eq_header_key(kv.0, key) {
+            return .Some(kv.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn Headers.get_all(h: Headers, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in h.entries {
+        if eq_header_key(kv.0, key) {
+            out.push(kv.1.clone())
+        }
+    }
+    out
+}
+
+pub fn Headers.contains(h: Headers, key: str) -> bool {
+    for kv in h.entries {
+        if eq_header_key(kv.0, key) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Headers.add(mut h: Headers, key: str, value: str) {
+    h.entries.push((key.clone(), value.clone()))
+}
+
+pub fn Headers.remove(mut h: Headers, key: str) -> bool {
+    let removed = false
+    let i: u64 = 0
+    while i < h.entries.len() {
+        if eq_header_key(h.entries[i].0, key) {
+            let _ = h.entries.try_remove(i)
+            removed = true
+        } else {
+            i = i + 1
+        }
+    }
+    removed
+}
+
+pub fn Headers.set(mut h: Headers, key: str, value: str) {
+    let _ = h.remove(key)
+    h.entries.push((key.clone(), value.clone()))
+}
+
+/// Encodes the `NATS/1.0` block (status line, headers, terminating blank line).
+pub fn Headers.encode(h: Headers, mut out: std.bytes.Bytes, status_code: u16, status_desc: str) {
+    out.push_str(HEADER_VERSION)
+    if status_code != 0 {
+        out.push_byte(32)
+        out.push_u64(status_code.to_u64())
+        if status_desc.len() > 0 {
+            out.push_byte(32)
+            out.push_str(status_desc)
+        }
+    }
+    out.push_str("\r\n")
+    for kv in h.entries {
+        out.push_str(kv.0)
+        out.push_str(": ")
+        out.push_str(kv.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+}
+
+priv fn hdr_next_line(block: [u8], from: u64) -> Option<(u64, u64, u64)> {
+    let n = block.len()
+    if from >= n {
+        return .None
+    }
+    let nl = std.bytes.find_byte(block, from, n, 10)
+    if nl == n {
+        return .None
+    }
+    let end = nl
+    if end > from && block[end - 1] == 13 {
+        end = end - 1
+    }
+    .Some((from, end, nl + 1))
+}
+
+priv fn hdr_is_ws(c: u8) -> bool {
+    c == 32 || c == 9
+}
+
+priv fn hdr_skip_ws(block: [u8], from: u64, end: u64) -> u64 {
+    let pos = from
+    while pos < end && hdr_is_ws(block[pos]) {
+        pos = pos + 1
+    }
+    pos
+}
+
+priv fn hdr_trim_end(block: [u8], from: u64, to: u64) -> u64 {
+    let pos = to
+    while pos > from && hdr_is_ws(block[pos - 1]) {
+        pos = pos - 1
+    }
+    pos
+}
+
+priv fn hdr_scan_nonspace(block: [u8], start: u64, end: u64) -> u64 {
+    let pos = start
+    while pos < end && !hdr_is_ws(block[pos]) {
+        pos = pos + 1
+    }
+    pos
+}
+
+priv fn hdr_parse_u16(block: [u8], from: u64, to: u64) -> Option<u16> {
+    if from >= to {
+        return .None
+    }
+    let v: u32 = 0
+    let i = from
+    while i < to {
+        let c = block[i]
+        if c < 48 || c > 57 {
+            return .None
+        }
+        v = v * 10 + (c - 48).to_u32()
+        if v > 65535 {
+            return .None
+        }
+        i = i + 1
+    }
+    .Some(v.to_u16())
+}
+
+priv fn hdr_slice_str(block: [u8], from: u64, to: u64) -> str fails { HeaderError } {
+    try {
+        std.text.from_utf8_slice(block[from..to])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+/// Parses a complete `NATS/1.0` header block (including the terminating blank line).
+pub fn parse_headers(block: [u8]) -> ParsedHeaders fails { HeaderError } {
+    let n = block.len()
+    if n == 0 {
+        fail .MissingVersion
+    }
+    let first = match hdr_next_line(block, 0) {
+        .Some(v) => v,
+        .None => fail .MissingEnd,
+    }
+    let (line_from, line_end, pos) = first
+    let vbytes: [u8] = HEADER_VERSION
+    if line_end - line_from < vbytes.len() {
+        fail .MissingVersion
+    }
+    let vi: u64 = 0
+    while vi < vbytes.len() {
+        if block[line_from + vi] != vbytes[vi] {
+            fail .MissingVersion
+        }
+        vi = vi + 1
+    }
+
+    let status_code: u16 = 0
+    let status_desc: str = ""
+    let after_ver = line_from + vbytes.len()
+    if after_ver < line_end {
+        if block[after_ver] != 32 {
+            fail .MissingVersion
+        }
+        let code_from = hdr_skip_ws(block, after_ver, line_end)
+        let code_to = hdr_scan_nonspace(block, code_from, line_end)
+        if code_from >= code_to {
+            fail .BadStatus
+        }
+        status_code = match hdr_parse_u16(block, code_from, code_to) {
+            .Some(c) => c,
+            .None => fail .BadStatus,
+        }
+        let desc_from = hdr_skip_ws(block, code_to, line_end)
+        let desc_to = hdr_trim_end(block, desc_from, line_end)
+        if desc_from < desc_to {
+            status_desc = hdr_slice_str(block, desc_from, desc_to)?
+        }
+    }
+
+    let headers = Headers.new()
+    let saw_end = false
+    while pos < n {
+        let (ls, le, nextp) = match hdr_next_line(block, pos) {
+            .Some(v) => v,
+            .None => fail .MalformedLine,
+        }
+        if ls == le {
+            saw_end = true
+            pos = nextp
+            if pos != n {
+                fail .MalformedLine
+            }
+            break
+        }
+        let colon = std.bytes.find_byte(block, ls, le, 58)
+        if colon == le {
+            fail .MalformedLine
+        }
+        if colon == ls {
+            fail .MalformedLine
+        }
+        // Header names carry no whitespace.
+        let ki = ls
+        while ki < colon {
+            if hdr_is_ws(block[ki]) {
+                fail .MalformedLine
+            }
+            ki = ki + 1
+        }
+        let vs = hdr_skip_ws(block, colon + 1, le)
+        if vs > le {
+            vs = le
+        }
+        let ve = hdr_trim_end(block, vs, le)
+        let key = hdr_slice_str(block, ls, colon)?
+        let value = hdr_slice_str(block, vs, ve)?
+        headers.add(key, value)
+        pos = nextp
+    }
+    if !saw_end {
+        fail .MissingEnd
+    }
+    ParsedHeaders { headers, status_code, status_desc }
+}

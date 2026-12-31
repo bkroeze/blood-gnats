@@ -1,0 +1,818 @@
+namespace gnats
+
+priv fn test_pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn test_url(port: u16) -> str {
+    std.text.concat("nats://127.0.0.1:", std.text.show(port.to_u64()))
+}
+
+priv linear struct TestServer {
+    priv port: u16,
+    priv child: std.sys.IoChild,
+}
+
+priv fn TestServer.port(s: TestServer) -> u16 {
+    s.port
+}
+
+priv fn TestServer.abort(move s: TestServer) needs { std.sys.Process } {
+    let TestServer { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn test_spawn_server(port: u16, argv: Vec<str>) -> TestServer needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return TestServer { port, child }
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+priv fn test_start_server(extra: Vec<str>) -> TestServer needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let port = test_pick_port()?
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64())]
+    for a in extra {
+        argv.push(a.clone())
+    }
+    test_spawn_server(port, argv)?
+}
+
+priv fn test_start_server_config(port: u16, config_path: str) -> TestServer needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["nats-server", "-c", config_path.clone()]
+    test_spawn_server(port, argv)?
+}
+
+test "connect handshake, publish, subscribe, headers and auto-unsub" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let opts = Options.default().with_sub_channel_cap(8)
+        let c = connect(test_url(port), opts)?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        assert Conn.max_payload(c) == 1048576
+        assert Conn.headers_supported(c)
+        assert Conn.server_id(c).len() > 0
+        let sub_res: Result<Sub, Error> = try { Conn.subscribe(mut c, "test.pubsub")? }
+        let sub = match sub_res {
+            .Ok(s) => s,
+            .Err(e) => fail e,
+        }
+        let r1: Result<(), Error> = try {
+            Conn.publish(mut c, "test.pubsub", b"hello")?
+            Conn.flush(mut c)?
+            let msg = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert msg.subject == "test.pubsub"
+            assert msg.payload == b"hello"
+            assert msg.headers.is_empty()
+
+            let hdrs = Headers.new()
+            hdrs.add("X-Test", "one")
+            hdrs.add("X-Test", "two")
+            let om = OutgoingMsg {
+                subject: "test.pubsub",
+                reply: "",
+                headers: hdrs,
+                payload: b"body".to_vec(),
+            }
+            Conn.publish_msg(mut c, move om)?
+            Conn.flush(mut c)?
+            let hm = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert hm.payload == b"body"
+            assert hm.status_code == 0
+            let vals = hm.headers.get_all("x-test")
+            assert vals.len() == 2
+            assert vals[0] == "one" && vals[1] == "two"
+            ()
+        }
+        match r1 {
+            .Ok(_) => Conn.unsubscribe(mut c, move sub)?,
+            .Err(e) => {
+                Sub.close(move sub)
+                fail e
+            }
+        }
+        let au = Conn.subscribe(mut c, "test.auto")?
+        let r2: Result<(), Error> = try {
+            Sub.auto_unsub(mut au, mut c, 2)?
+            Conn.publish(mut c, "test.auto", b"1")?
+            Conn.publish(mut c, "test.auto", b"2")?
+            Conn.publish(mut c, "test.auto", b"3")?
+            Conn.flush(mut c)?
+            let a1 = Sub.next_timeout(mut au, mut c, 2_000_000_000)?
+            let a2 = Sub.next_timeout(mut au, mut c, 2_000_000_000)?
+            assert a1.payload == b"1" && a2.payload == b"2"
+            let extra = try { Sub.next_timeout(mut au, mut c, 200_000_000)? }
+            match extra {
+                .Err(Error.Timeout(_)) => assert true,
+                .Err(Error.Closed) => assert true,
+                _ => assert false,
+            }
+            ()
+        }
+        Sub.close(move au)
+        match r2 {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn test_echo_responder(url: str, ready: std.sync.Channel<u64>) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let rc_res: Result<Conn, Error> = try { connect(url, Options.default())? }
+    let rc = match rc_res {
+        .Ok(c) => c,
+        .Err(_) => return 1u64,
+    }
+    let sub_res: Result<Sub, Error> = try { Conn.subscribe(mut rc, "svc.echo")? }
+    let sub = match sub_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            Conn.close(move rc)
+            return 1u64
+        }
+    }
+    let _ = ready.send(1u64)
+    let msg_res: Result<Msg, Error> = try { Sub.next_timeout(mut sub, mut rc, 3_000_000_000)? }
+    let status: u64 = match msg_res {
+        .Ok(m) => {
+            let reply = OutgoingMsg {
+                subject: m.reply.clone(),
+                reply: "",
+                headers: Headers.new(),
+                payload: m.payload.clone(),
+            }
+            let pub_res: Result<(), Error> = try { Conn.publish_msg(mut rc, move reply)? }
+            match pub_res {
+                .Ok(_) => {
+                    let flush_res: Result<(), Error> = try { Conn.flush_pending(mut rc)? }
+                    match flush_res {
+                        .Ok(_) => 0u64,
+                        .Err(_) => 1u64,
+                    }
+                }
+                .Err(_) => 1u64,
+            }
+        }
+        .Err(_) => 2u64,
+    }
+    let unsub_res: Result<(), Error> = try { Conn.unsubscribe(mut rc, move sub)? }
+    match unsub_res {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    Conn.close(move rc)
+    status
+}
+
+test "request/reply over inbox mux and 503 No Responders" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let url = test_url(port)
+        let opts = Options.default().with_flush_timeout_ms(3000)
+        let c = connect(url, opts)?
+        defer Conn.close(move c)
+
+        let none = try { Conn.request(mut c, "svc.missing", b"x", 1000)? }
+        match none {
+            .Err(Error.NoResponders) => assert true,
+            _ => assert false,
+        }
+
+        let ready = std.sync.Channel.new<u64>(1)
+        let status: u64 = scope {
+            let t = fork { test_echo_responder(url.clone(), ready) }
+            match ready.recv_timeout(3_000_000_000) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let req_res: Result<Msg, Error> = try { Conn.request_with_timeout(mut c, "svc.echo", b"ping", 3000)? }
+            let req_status: u64 = match req_res {
+                .Ok(reply) => {
+                    assert reply.subject.len() > 0
+                    assert reply.payload == b"ping"
+                    0u64
+                }
+                .Err(_) => 3u64,
+            }
+            let joined: u64 = std.tasks.Task.join(move t).ok() ?? 9u64
+            if req_status == 0 { joined } else { 100u64 + req_status + joined }
+        }
+        std.sync.Channel.release(move ready)
+        assert status == 0
+    }
+}
+
+test "user/pass and token auth work, wrong credentials fail" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server(["--user", "alice", "--pass", "s3cret"])?
+        let port = srv.port()
+        defer srv.abort()
+        let url = std.text.concat("nats://alice:s3cret@127.0.0.1:", std.text.show(port.to_u64()))
+        let c = connect(url, Options.default())?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+
+        let bad_url = std.text.concat("nats://alice:wrong@127.0.0.1:", std.text.show(port.to_u64()))
+        let bad: Result<Conn, Error> = try { connect(bad_url, Options.default())? }
+        match bad {
+            .Err(Error.Server(msg)) => assert msg.contains("Authorization"),
+            .Err(_) => assert false,
+            .Ok(c) => {
+                Conn.close(move c)
+                assert false
+            }
+        }
+    }
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server(["--auth", "tok123"])?
+        let port = srv.port()
+        defer srv.abort()
+        let url = std.text.concat("nats://tok123@127.0.0.1:", std.text.show(port.to_u64()))
+        let c = connect(url, Options.default())?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+    }
+}
+
+test "scoped for_each handler consumes messages and returns at max_msgs" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_sub_channel_cap(8))?
+        defer Conn.close(move c)
+        let s = Conn.subscribe(mut c, "test.each")?
+        let r: Result<(), Error> = try {
+            Sub.auto_unsub(mut s, mut c, 2)?
+            Conn.publish(mut c, "test.each", b"one")?
+            Conn.publish(mut c, "test.each", b"two")?
+            Conn.flush(mut c)?
+            let count: u64 = 0
+            Sub.for_each(mut s, mut c, 2, 2000, { m =>
+                assert m.payload.len() > 0
+                count = count + 1
+            })?
+            assert count == 2
+            ()
+        }
+        Sub.close(move s)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "bounded subscription drops overflow messages and counts slow consumer drops" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_sub_channel_cap(8))?
+        defer Conn.close(move c)
+        let s = Conn.subscribe_with(mut c, "test.slow", "", 0, 1)?
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "test.slow", b"a")?
+            Conn.publish(mut c, "test.slow", b"b")?
+            Conn.publish(mut c, "test.slow", b"c")?
+            Conn.publish(mut c, "test.slow", b"d")?
+            Conn.flush(mut c)?
+            assert Conn.dropped_messages(c) >= 1
+            ()
+        }
+        Conn.unsubscribe(mut c, move s)?
+        match r {
+            .Ok(_) => assert true,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "parse_server_info reads limits and connect_urls discovery" {
+    let info = parse_server_info("{\"server_id\":\"S1\",\"max_payload\":1048576,\"headers\":true,\"port\":4222,\"proto\":1,\"connect_urls\":[\"127.0.0.1:4223\",\"127.0.0.1:4224\"]}")?
+    assert info.server_id == "S1"
+    assert info.max_payload == 1048576
+    assert info.headers
+    assert info.port == 4222
+    assert info.proto == 1
+    assert info.connect_urls.len() == 2
+    assert info.connect_urls[0] == "127.0.0.1:4223"
+    assert info.connect_urls[1] == "127.0.0.1:4224"
+}
+
+test "connect_urls discovery merges new servers and skips duplicates" {
+    let list = resolve_servers("nats://127.0.0.1:4222", Options.default())?
+    merge_discovered_urls(mut list, ["127.0.0.1:4223", "127.0.0.1:4222", "not a host"])
+    assert list.len() == 2
+    assert list[0].port == 4222
+    assert list[1].port == 4223
+}
+
+test "initial connect falls through an unavailable server to the next" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let url = std.text.concat("nats://127.0.0.1:1,", test_url(port))
+        let opts = Options.default().with_connect_timeout_ms(200)
+        let c = connect(url, opts)?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        assert Conn.current_server_url(c).contains(std.text.show(port.to_u64()))
+    }
+}
+
+test "pool failover reconnects, resubscribes, and flushes pending publishes" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srvA = test_start_server([])?
+        let b_res: Result<TestServer, std.sys.IoError> = try { test_start_server([])? }
+        let srvB = match move b_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                srvA.abort()
+                fail e
+            }
+        }
+        defer srvB.abort()
+        let portA = srvA.port()
+        let portB = srvB.port()
+        let url_list = std.text.concat(test_url(portA), std.text.concat(",", test_url(portB)))
+        let opts = Options.default().with_reconnect_wait_ms(5).with_max_reconnect(50).with_sub_channel_cap(16)
+        let c_res: Result<Conn, Error> = try { connect(url_list, opts)? }
+        let c = match c_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                srvA.abort()
+                fail e
+            }
+        }
+        let c2_res: Result<Conn, Error> = try { connect(test_url(portB), Options.default())? }
+        let c2 = match c2_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                Conn.close(move c)
+                srvA.abort()
+                fail e
+            }
+        }
+        srvA.abort()
+        defer Conn.close(move c)
+        defer Conn.close(move c2)
+
+        assert Conn.server_count(c) == 2
+        assert Conn.current_server_url(c).contains(std.text.show(portA.to_u64()))
+
+        let own = Conn.subscribe(mut c, "own.resub")?
+        defer Sub.close(move own)
+        let s2 = Conn.subscribe(mut c2, "failover.pending")?
+        defer Sub.close(move s2)
+        Conn.flush(mut c2)?
+
+        Conn.publish(mut c, "failover.pending", b"survived")?
+        Conn.flush(mut c)?
+
+        assert Conn.reconnects(c) >= 1
+        assert Conn.current_server_url(c).contains(std.text.show(portB.to_u64()))
+        let msg = Sub.next_timeout(mut s2, mut c2, 2_000_000_000)?
+        assert msg.payload == b"survived"
+
+        Conn.publish(mut c2, "own.resub", b"resub-ok")?
+        Conn.flush(mut c2)?
+        let own_msg = Sub.next_timeout(mut own, mut c, 2_000_000_000)?
+        assert own_msg.payload == b"resub-ok"
+    }
+}
+
+test "ping timeout reconnects after max_pings_out is exceeded" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let opts = Options.default()
+            .with_ping_interval_ms(10)
+            .with_max_pings_out(1)
+            .with_reconnect_wait_ms(5)
+            .with_max_reconnect(20)
+        let c = connect(test_url(port), opts)?
+        defer Conn.close(move c)
+        std.sys.Clock.sleep(std.time.millis(20))
+        let _ = Conn.poll(mut c, .Some(0))?
+        assert Conn.reconnects(c) == 0
+        std.sys.Clock.sleep(std.time.millis(20))
+        let _ = Conn.poll(mut c, .Some(0))?
+        assert Conn.reconnects(c) >= 1
+        assert Conn.is_connected(c)
+        let s = Conn.subscribe(mut c, "after.ping")?
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "after.ping", b"ok")?
+            Conn.flush(mut c)?
+            let m = Sub.next_timeout(mut s, mut c, 2_000_000_000)?
+            assert m.payload == b"ok"
+            ()
+        }
+        Sub.close(move s)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "graceful drain flushes publishes and delivers queued messages before closing" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_sub_channel_cap(8))?
+        let sub_res: Result<Sub, Error> = try { Conn.subscribe(mut c, "drain.test")? }
+        let sub = match sub_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                Conn.close(move c)
+                fail e
+            }
+        }
+        let pub_res: Result<(), Error> = try {
+            Conn.publish(mut c, "drain.test", b"1")?
+            Conn.publish(mut c, "drain.test", b"2")?
+            Conn.publish(mut c, "drain.test", b"3")?
+            ()
+        }
+        match pub_res {
+            .Ok(_) => (),
+            .Err(e) => {
+                Sub.close(move sub)
+                Conn.close(move c)
+                fail e
+            }
+        }
+        Conn.drain(move c)
+        let got: u64 = 0
+        while true {
+            match Sub.try_next(sub) {
+                .Some(_) => got = got + 1,
+                .None => break,
+            }
+        }
+        assert got == 3
+        assert Sub.is_closed(sub)
+        Sub.close(move sub)
+    }
+}
+
+test "reconnect exhaustion reports ReconnectExhausted" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        let opts = Options.default()
+            .with_reconnect_wait_ms(1)
+            .with_max_reconnect(2)
+            .with_connect_timeout_ms(100)
+        let c_res: Result<Conn, Error> = try { connect(test_url(port), opts)? }
+        let c = match c_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                srv.abort()
+                fail e
+            }
+        }
+        srv.abort()
+        let r: Result<(), Error> = try { Conn.flush(mut c)? }
+        Conn.close(move c)
+        match r {
+            .Err(Error.ReconnectExhausted) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "NKey auth works with live nats-server and rejects unknown keys" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-nkey")?
+        defer tmp.close_quiet()
+        let port = test_pick_port()?
+        let seed: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < 32 {
+            seed[i] = (i + 3).to_u8()
+            i = i + 1
+        }
+        let seed_str = encode_nkey_seed(.User, seed)
+        let pub = decode_nkey_seed(seed_str)?.public_key
+        let conf = "host: \"127.0.0.1\"\nport: ${port}\nauthorization {\n  users = [\n    { nkey: \"${pub}\" }\n  ]\n}\n"
+        let conf_bytes: [u8] = conf
+        let cfg_path = std.text.concat(tmp.path(), "/nats.conf")
+        std.sys.Fs.write_atomic(cfg_path, conf_bytes)?
+        let srv = test_start_server_config(port, cfg_path)?
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_nkey_seed(seed_str))?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        let sub = Conn.subscribe(mut c, "auth.nkey")?
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "auth.nkey", b"verified")?
+            Conn.flush(mut c)?
+            let m = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m.payload == b"verified"
+            ()
+        }
+        Sub.close(move sub)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        let wrong_seed: [u8; 32] = [0u8; 32]
+        wrong_seed[31] = 77
+        let wrong_str = encode_nkey_seed(.User, wrong_seed)
+        let bad: Result<Conn, Error> = try { connect(test_url(port), Options.default().with_nkey_seed(wrong_str))? }
+        match bad {
+            .Err(Error.Server(msg)) => assert msg.contains("Authorization"),
+            .Err(_) => assert false,
+            .Ok(bad_c) => {
+                Conn.close(move bad_c)
+                assert false
+            }
+        }
+    }
+}
+
+test "TLS server authentication works with live nats-server" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-tls")?
+        defer tmp.close_quiet()
+        let ca_path = std.text.concat(tmp.path(), "/ca.pem")
+        let cert_path = std.text.concat(tmp.path(), "/server.pem")
+        let key_path = std.text.concat(tmp.path(), "/server.key")
+        let ca_bytes: [u8] = TEST_CA_PEM
+        let cert_bytes: [u8] = TEST_SERVER_CERT_PEM
+        let key_bytes: [u8] = TEST_SERVER_KEY_PEM
+        std.sys.Fs.write_atomic(ca_path, ca_bytes)?
+        std.sys.Fs.write_atomic(cert_path, cert_bytes)?
+        std.sys.Fs.write_atomic(key_path, key_bytes)?
+
+        let srv = test_start_server(["--tls", "--tlscert", cert_path.clone(), "--tlskey", key_path.clone()])?
+        defer srv.abort()
+        let port = srv.port()
+
+        // Implicit tls:// URL.
+        let opts = Options.default().with_tls_ca_file(ca_path)
+        let c = connect("tls://127.0.0.1:${port}", opts)?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        let sub = Conn.subscribe(mut c, "tls.pubsub")?
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "tls.pubsub", b"encrypted")?
+            Conn.flush(mut c)?
+            let m = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m.payload == b"encrypted"
+            ()
+        }
+        Sub.close(move sub)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        // nats:// URL on a TLS-required server upgrades from INFO.
+        let c2 = connect(test_url(port), Options.default().with_tls_ca_file(ca_path))?
+        defer Conn.close(move c2)
+        assert Conn.is_connected(c2)
+        let r2: Result<(), Error> = try {
+            Conn.flush(mut c2)?
+            ()
+        }
+        match r2 {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        // Wrong server name must fail certificate verification.
+        let bad = try { connect("tls://127.0.0.1:${port}", Options.default().with_tls_ca_file(ca_path).with_tls_server_name("wrong.example"))? }
+        match bad {
+            .Err(_) => assert true,
+            .Ok(bad_c) => {
+                Conn.close(move bad_c)
+                assert false
+            }
+        }
+    }
+}
+
+test "WebSocket ws and wss transport work with live nats-server" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-ws")?
+        defer tmp.close_quiet()
+        let ca_path = std.text.concat(tmp.path(), "/ca.pem")
+        let cert_path = std.text.concat(tmp.path(), "/server.pem")
+        let key_path = std.text.concat(tmp.path(), "/server.key")
+        let ca_bytes: [u8] = TEST_CA_PEM
+        let cert_bytes: [u8] = TEST_SERVER_CERT_PEM
+        let key_bytes: [u8] = TEST_SERVER_KEY_PEM
+        std.sys.Fs.write_atomic(ca_path, ca_bytes)?
+        std.sys.Fs.write_atomic(cert_path, cert_bytes)?
+        std.sys.Fs.write_atomic(key_path, key_bytes)?
+
+        // Plain ws:// on a websocket-only config.
+        let main_port = test_pick_port()?
+        let ws_port_a = test_pick_port()?
+        let ws_port = if ws_port_a == main_port { test_pick_port()? } else { ws_port_a }
+        let ws_conf = "host: \"127.0.0.1\"\nport: ${main_port}\nwebsocket {\n  port: ${ws_port}\n  no_tls: true\n}\n"
+        let ws_conf_bytes: [u8] = ws_conf
+        let ws_conf_path = std.text.concat(tmp.path(), "/ws.conf")
+        std.sys.Fs.write_atomic(ws_conf_path, ws_conf_bytes)?
+        let srv_ws = test_start_server_config(main_port, ws_conf_path)?
+        defer srv_ws.abort()
+
+        let c = connect("ws://127.0.0.1:${ws_port}", Options.default())?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        let sub = Conn.subscribe(mut c, "ws.pubsub")?
+        let big: Vec<u8> = []
+        let bi: u64 = 0
+        while bi < 70000 {
+            big.push((bi % 251).to_u8())
+            bi = bi + 1
+        }
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "ws.pubsub", b"hello-ws")?
+            Conn.flush(mut c)?
+            let m1 = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m1.payload == b"hello-ws"
+            Conn.publish(mut c, "ws.pubsub", big.view_of())?
+            Conn.flush(mut c)?
+            let m2 = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m2.payload.len() == 70000
+            assert m2.payload == big
+            // Headers over WS framing.
+            let hdr = Headers.new()
+            hdr.add("X-WS", "yes")
+            let om = OutgoingMsg { subject: "ws.pubsub", reply: "", headers: hdr, payload: b"hdr".to_vec() }
+            Conn.publish_msg(mut c, move om)?
+            Conn.flush(mut c)?
+            let m3 = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m3.headers.get("x-ws") is .Some("yes")
+            assert m3.payload == b"hdr"
+            ()
+        }
+        Sub.close(move sub)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        // Secure wss:// (TLS before WebSocket upgrade).
+        let main_port2 = test_pick_port()?
+        let wss_port_raw = test_pick_port()?
+        let wss_port = if wss_port_raw == main_port2 { test_pick_port()? } else { wss_port_raw }
+        let wss_conf = "host: \"127.0.0.1\"\nport: ${main_port2}\nwebsocket {\n  port: ${wss_port}\n  tls {\n    cert_file: \"${cert_path}\"\n    key_file: \"${key_path}\"\n  }\n}\n"
+        let wss_conf_bytes: [u8] = wss_conf
+        let wss_conf_path = std.text.concat(tmp.path(), "/wss.conf")
+        std.sys.Fs.write_atomic(wss_conf_path, wss_conf_bytes)?
+        let srv_wss = test_start_server_config(main_port2, wss_conf_path)?
+        defer srv_wss.abort()
+        let c2 = connect("wss://127.0.0.1:${wss_port}", Options.default().with_tls_ca_file(ca_path))?
+        defer Conn.close(move c2)
+        assert Conn.is_connected(c2)
+        let sub2 = Conn.subscribe(mut c2, "wss.pubsub")?
+        let r2: Result<(), Error> = try {
+            Conn.publish(mut c2, "wss.pubsub", b"secure-ws")?
+            Conn.flush(mut c2)?
+            let m = Sub.next_timeout(mut sub2, mut c2, 2_000_000_000)?
+            assert m.payload == b"secure-ws"
+            ()
+        }
+        Sub.close(move sub2)
+        match r2 {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "JWT creds authentication works with live operator-mode nats-server" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let tmp = std.test.TempDir.with_prefix("gnats-jwt")?
+        defer tmp.close_quiet()
+        let port = test_pick_port()?
+        let conf = "host: \"127.0.0.1\"\nport: ${port}\noperator: ${TEST_JWT_OPERATOR}\nresolver: MEMORY\nresolver_preload: {\n  ${TEST_JWT_ACCOUNT_ID}: ${TEST_JWT_ACCOUNT}\n}\n"
+        let conf_bytes: [u8] = conf
+        let cfg_path = std.text.concat(tmp.path(), "/nats.conf")
+        let creds_path = std.text.concat(tmp.path(), "/user.creds")
+        let creds_bytes: [u8] = TEST_CREDS_TEXT
+        std.sys.Fs.write_atomic(cfg_path, conf_bytes)?
+        std.sys.Fs.write_atomic(creds_path, creds_bytes)?
+        let srv = test_start_server_config(port, cfg_path)?
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_creds_file(creds_path))?
+        defer Conn.close(move c)
+        assert Conn.is_connected(c)
+        let sub = Conn.subscribe(mut c, "jwt.auth")?
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "jwt.auth", b"jwt-ok")?
+            Conn.flush(mut c)?
+            let m = Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert m.payload == b"jwt-ok"
+            ()
+        }
+        Sub.close(move sub)
+        match r {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+
+        // No credentials must be rejected.
+        let bad: Result<Conn, Error> = try { connect(test_url(port), Options.default())? }
+        match bad {
+            .Err(Error.Server(msg)) => assert msg.contains("Authorization"),
+            .Err(_) => assert false,
+            .Ok(bad_c) => {
+                Conn.close(move bad_c)
+                assert false
+            }
+        }
+    }
+}
+
+test "queue group delivers each message to one member" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default().with_sub_channel_cap(8))?
+        defer Conn.close(move c)
+        let s1 = Conn.queue_subscribe(mut c, "jobs.run", "workers")?
+        let s2_res: Result<Sub, Error> = try { Conn.queue_subscribe(mut c, "jobs.run", "workers")? }
+        let s2 = match s2_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                Sub.close(move s1)
+                fail e
+            }
+        }
+        let r: Result<(), Error> = try {
+            Conn.publish(mut c, "jobs.run", b"job-1")?
+            Conn.publish(mut c, "jobs.run", b"job-2")?
+            Conn.flush(mut c)?
+            let received: u64 = 0
+            let polls: u64 = 0
+            while received < 2 && polls < 50 {
+                let _ = Conn.poll(mut c, .Some(20_000_000))?
+                polls = polls + 1
+                while true {
+                    match Sub.try_next(s1) {
+                        .Some(m) => {
+                            assert m.payload.len() > 0
+                            received = received + 1
+                        }
+                        .None => break,
+                    }
+                }
+                while true {
+                    match Sub.try_next(s2) {
+                        .Some(m) => {
+                            assert m.payload.len() > 0
+                            received = received + 1
+                        }
+                        .None => break,
+                    }
+                }
+            }
+            assert received == 2
+            ()
+        }
+        let u1 = try { Conn.unsubscribe(mut c, move s1)? }
+        let u2 = try { Conn.unsubscribe(mut c, move s2)? }
+        match r {
+            .Ok(_) => {
+                assert u1.is_ok() && u2.is_ok()
+            }
+            .Err(e) => fail e,
+        }
+    }
+}

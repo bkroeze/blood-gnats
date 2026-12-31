@@ -1,0 +1,95 @@
+namespace gnats
+
+test "parse status-only header block" {
+    let block = b"NATS/1.0 503 No Responders\r\n\r\n"
+    let p = parse_headers(block)?
+    assert p.status_code == STATUS_NO_RESPONDERS
+    assert p.status_desc == "No Responders"
+    assert p.headers.is_empty()
+}
+
+test "parse header block with values and duplicates" {
+    let block = std.bytes.Bytes.new()
+    block.push_str("NATS/1.0\r\n")
+    block.push_str("Content-Type: application/json\r\n")
+    block.push_str("X-Multi: one\r\n")
+    block.push_str("X-Multi: two\r\n")
+    block.push_str("X-Number: 42\r\n")
+    block.push_str("\r\n")
+    let p = parse_headers(block.view_of())?
+    assert p.status_code == 0
+    assert p.status_desc == ""
+    assert p.headers.len() == 4
+    assert p.headers.contains("content-type")
+    assert p.headers.get("CONTENT-TYPE") is .Some("application/json")
+    let all = p.headers.get_all("x-multi")
+    assert all.len() == 2
+    assert all[0] == "one" && all[1] == "two"
+    assert p.headers.get("X-Number") is .Some("42")
+    assert p.headers.get("missing") is .None
+}
+
+test "header map set/add/remove semantics" {
+    let h = Headers.new()
+    h.add("A", "1")
+    h.add("a", "2")
+    assert h.len() == 2
+    h.set("A", "3")
+    assert h.len() == 1
+    assert h.get("a") is .Some("3")
+    assert h.remove("a")
+    assert !h.remove("a")
+    assert h.is_empty()
+}
+
+test "encode and parse header block round-trip" {
+    let h = Headers.new()
+    h.add("Content-Type", "text/plain")
+    h.add("X-A", "one")
+    h.add("X-A", "two")
+    let out = std.bytes.Bytes.new()
+    h.encode(mut out, STATUS_TIMEOUT, "Request Timeout")
+    let text = std.text.from_utf8_slice(out.view_of())?
+    assert text == "NATS/1.0 408 Request Timeout\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"
+    let p = parse_headers(out.view_of())?
+    assert p.status_code == STATUS_TIMEOUT
+    assert p.status_desc == "Request Timeout"
+    assert p.headers.len() == 3
+    assert p.headers.get("content-type") is .Some("text/plain")
+}
+
+test "invalid header blocks fail" {
+    let bad_ver = b"HTTP/1.1 200 OK\r\n\r\n"
+    match try { parse_headers(bad_ver)? } {
+        .Err(HeaderError.MissingVersion) => assert true,
+        _ => assert false,
+    }
+    let no_end = b"NATS/1.0\r\nA: B\r\n"
+    match try { parse_headers(no_end)? } {
+        .Err(HeaderError.MissingEnd) => assert true,
+        _ => assert false,
+    }
+    let bad_line = b"NATS/1.0\r\nNoColon\r\n\r\n"
+    match try { parse_headers(bad_line)? } {
+        .Err(HeaderError.MalformedLine) => assert true,
+        _ => assert false,
+    }
+    let bad_status = b"NATS/1.0 abc Bad\r\n\r\n"
+    match try { parse_headers(bad_status)? } {
+        .Err(HeaderError.BadStatus) => assert true,
+        _ => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hdr_hot_parse(block: [u8]) -> u16 {
+    match try { parse_headers(block)? } {
+        .Ok(p) => p.status_code,
+        .Err(_) => 0,
+    }
+}
+
+test "headerless status block parse allocates nothing" {
+    let block = b"NATS/1.0 503 No Responders\r\n\r\n"
+    assert hdr_hot_parse(block) == STATUS_NO_RESPONDERS
+}

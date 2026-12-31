@@ -1,0 +1,68 @@
+/// NATS NUID: 12-character random prefix plus 10-character base62 sequence.
+namespace gnats
+
+pub const NUID_LENGTH: u64 = 22
+
+priv const NUID_ALPHA: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+priv const NUID_BASE: u64 = 62
+priv const NUID_PRE_LEN: u64 = 12
+priv const NUID_MAX_SEQ: u64 = 839299365868340224
+
+pub struct Nuid {
+    prefix: [u8; 12],
+    seq: u64,
+}
+
+priv fn nuid_alpha_byte(i: u64) -> u8 requires i < 62 {
+    let alpha: [u8] = NUID_ALPHA
+    alpha[i]
+}
+
+priv fn nuid_randomize(mut n: Nuid) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let seed = std.sys.Random.bytes(20)?
+    let i: u64 = 0
+    while i < NUID_PRE_LEN {
+        n.prefix[i] = nuid_alpha_byte(seed[i].to_u64() % NUID_BASE)
+        i = i + 1
+    }
+    let raw: u64 = 0
+    let j: u64 = 12
+    while j < 20 {
+        raw = (raw << 8) | seed[j].to_u64()
+        j = j + 1
+    }
+    n.seq = raw % NUID_MAX_SEQ
+}
+
+pub fn Nuid.new() -> Nuid needs { std.sys.Random } fails { std.os.Errno } {
+    let n = Nuid { prefix: [0u8; 12], seq: 0 }
+    nuid_randomize(mut n)?
+    n
+}
+
+/// Advances the sequence and writes the next 22-byte NUID into `out` without allocating.
+pub fn Nuid.next_into(mut n: Nuid, mut out: [u8; 22]) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    n.seq = n.seq + 1
+    if n.seq >= NUID_MAX_SEQ {
+        nuid_randomize(mut n)?
+    }
+    let i: u64 = 0
+    while i < NUID_PRE_LEN {
+        out[i] = n.prefix[i]
+        i = i + 1
+    }
+    let s = n.seq
+    let j: u64 = NUID_LENGTH
+    while j > NUID_PRE_LEN {
+        j = j - 1
+        out[j] = nuid_alpha_byte(s % NUID_BASE)
+        s = s / NUID_BASE
+    }
+}
+
+/// Convenience form returning an owned 22-byte `str` (inline, no heap allocation).
+pub fn Nuid.next_str(mut n: Nuid) -> str needs { std.sys.Random } fails { std.os.Errno, std.Malformed } {
+    let out: [u8; 22] = [0u8; 22]
+    n.next_into(mut out)?
+    std.text.from_utf8_slice(out)?
+}

@@ -1,0 +1,254 @@
+/// Linear subscription handle (bounded Channel<Msg>) and Conn subscribe/unsubscribe operations.
+namespace gnats
+
+pub linear struct Sub {
+    priv sid: u64,
+    priv subject: str,
+    priv queue: str,
+    priv channel: std.sync.Channel<Msg>,
+}
+
+priv linear struct SubEntry {
+    priv sid: u64,
+    priv subject: str,
+    priv queue: str,
+    priv sink: std.sync.Sink<Msg>,
+    priv delivered: u64,
+    priv max_msgs: u64,
+}
+
+pub fn Sub.sid(s: Sub) -> u64 {
+    s.sid
+}
+
+pub fn Sub.subject(s: Sub) -> str {
+    s.subject.clone()
+}
+
+pub fn Sub.queue(s: Sub) -> str {
+    s.queue.clone()
+}
+
+pub fn Sub.is_closed(s: Sub) -> bool {
+    s.channel.is_closed()
+}
+
+pub fn Sub.try_next(s: Sub) -> Option<Msg> {
+    match s.channel.try_recv() {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+/// Waits indefinitely for the next message on this subscription, pumping the connection.
+pub fn Sub.next(mut s: Sub, mut c: Conn) -> Msg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        match s.try_next() {
+            .Some(m) => return m,
+            .None => (),
+        }
+        if s.channel.is_closed() {
+            fail Error.Closed
+        }
+        let _ = Conn.poll(mut c, .None)?
+    }
+    fail Error.Closed
+}
+
+/// Waits up to `timeout_ns` for the next message on this subscription, pumping the connection.
+pub fn Sub.next_timeout(
+    mut s: Sub,
+    mut c: Conn,
+    timeout_ns: u64,
+) -> Msg needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    match s.try_next() {
+        .Some(m) => return m,
+        .None => (),
+    }
+    let deadline = deadline_after_ns(timeout_ns)
+    while true {
+        match s.try_next() {
+            .Some(m) => return m,
+            .None => (),
+        }
+        if s.channel.is_closed() {
+            fail Error.Closed
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout("subscription timeout")
+        }
+        let rem = deadline - now
+        let n = Conn.poll(mut c, .Some(rem))?
+        if n == 0 {
+            fail Error.Timeout("subscription timeout")
+        }
+    }
+    fail Error.Closed
+}
+
+/// Runs a scoped handler for incoming messages. `max_msgs == 0` runs until `timeout_ms` expires
+/// (`timeout_ms == 0` waits forever). A timeout ends the loop normally.
+pub fn Sub.for_each(
+    mut s: Sub,
+    mut c: Conn,
+    max_msgs: u64,
+    timeout_ms: u64,
+    handler: (Msg) -> (),
+) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let received: u64 = 0
+    while max_msgs == 0 || received < max_msgs {
+        if timeout_ms == 0 {
+            let msg = Sub.next(mut s, mut c)?
+            handler(msg)
+        } else {
+            let res = try { Sub.next_timeout(mut s, mut c, timeout_ms * 1_000_000)? }
+            match move res {
+                .Ok(msg) => handler(msg),
+                .Err(Error.Timeout(_)) => break,
+                .Err(e) => fail e,
+            }
+        }
+        received = received + 1
+    }
+}
+
+/// Releases the receiver channel without telling the server to unsubscribe.
+pub fn Sub.close(move s: Sub) {
+    let Sub { channel, .. } = move s
+    std.sync.Channel.close(channel)
+    std.sync.Channel.release(move channel)
+}
+
+pub fn Conn.subscribe(mut c: Conn, subject: str) -> Sub needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_subscribe_impl(mut c, subject, "", 0, 0)?
+}
+
+pub fn Conn.queue_subscribe(
+    mut c: Conn,
+    subject: str,
+    queue: str,
+) -> Sub needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_subscribe_impl(mut c, subject, queue, 0, 0)?
+}
+
+pub fn Conn.subscribe_with(
+    mut c: Conn,
+    subject: str,
+    queue: str,
+    max_msgs: u64,
+    channel_cap: u64,
+) -> Sub needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_subscribe_impl(mut c, subject, queue, max_msgs, channel_cap)?
+}
+
+priv fn conn_subscribe_impl(
+    mut c: Conn,
+    subject: str,
+    queue: str,
+    max_msgs: u64,
+    channel_cap: u64,
+) -> Sub needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.connected {
+        fail Error.Closed
+    }
+    if !valid_sub_subject(subject) {
+        fail Error.InvalidSubject(subject.clone())
+    }
+    if queue.len() > 0 && !valid_queue_group(queue) {
+        fail Error.InvalidQueue(queue.clone())
+    }
+    let cap = if channel_cap == 0 { c.opts.sub_channel_cap } else { channel_cap }
+    let sid = c.next_sid
+    encode_sub(mut c.tx, subject, queue, sid)
+    if max_msgs > 0 {
+        encode_unsub(mut c.tx, sid, .Some(max_msgs))
+    }
+    write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    c.next_sid = c.next_sid + 1
+    let ch = std.sync.Channel.new<Msg>(cap)
+    let sink = ch.sink()
+    c.subs.push(SubEntry {
+        sid,
+        subject: subject.clone(),
+        queue: queue.clone(),
+        sink,
+        delivered: 0,
+        max_msgs,
+    })
+    Sub { sid, subject: subject.clone(), queue: queue.clone(), channel: ch }
+}
+
+/// Sets a server-side auto-unsubscribe count on this subscription and returns success.
+pub fn Sub.auto_unsub(mut s: Sub, mut c: Conn, max_msgs: u64) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    if max_msgs == 0 {
+        fail Error.Config("auto-unsub max_msgs must be > 0")
+    }
+    encode_unsub(mut c.tx, s.sid, .Some(max_msgs))
+    write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    let i: u64 = 0
+    while i < c.subs.len() {
+        if c.subs[i].sid == s.sid {
+            c.subs[i].max_msgs = max_msgs
+            if c.subs[i].delivered >= max_msgs {
+                conn_remove_sub_at(mut c, i)
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn Conn.unsubscribe(mut c: Conn, move s: Sub) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let sid = s.sid
+    encode_unsub(mut c.tx, sid, .None)
+    let failed: Option<Error> = match try { write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))? } {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+    conn_remove_sub_by_sid(mut c, sid)
+    Sub.close(move s)
+    match move failed {
+        .Some(e) => fail e,
+        .None => (),
+    }
+}
+
+pub fn Sub.unsubscribe(move s: Sub, mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    Conn.unsubscribe(mut c, move s)?
+}
+
+priv fn conn_remove_sub_by_sid(mut c: Conn, sid: u64) {
+    let i: u64 = 0
+    while i < c.subs.len() {
+        if c.subs[i].sid == sid {
+            conn_remove_sub_at(mut c, i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+priv fn conn_remove_sub_at(mut c: Conn, at: u64) {
+    if c.subs.try_remove(at) is .Some(e) {
+        let SubEntry { sink, .. } = move e
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn conn_release_subs(move subs: Vec<SubEntry>) {
+    loop (rest = subs) {
+        match std.Vec.into_empty(move rest) {
+            .Ok(_) => break,
+            .Err(v) => {
+                while v.try_remove(0) is .Some(e) {
+                    let SubEntry { sink, .. } = move e
+                    std.sync.Sink.close(sink)
+                    std.sync.Sink.release(move sink)
+                }
+                continue(v)
+            }
+        }
+    }
+}
