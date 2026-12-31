@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in blood go nats-server python3; do
+for tool in blood go nats-server python3 timeout; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "run_compare.sh: missing required tool: $tool" >&2
         exit 1
@@ -82,28 +82,37 @@ SCENARIOS=(
     "js_fetch_256b|--mode js_fetch --size 256 --count $(scale_count 300)"
 )
 
+ROUNDS="${BENCH_ROUNDS:-6}"
+if [[ "$ROUNDS" -lt 6 ]]; then ROUNDS=6; fi
+TIMEOUT_S="${BENCH_TIMEOUT_S:-120}"
+
 run_one() {
     local scenario="$1" lang="$2" round="$3"; shift 3
     local -a args=("$@")
     local out=""
     if [[ "$lang" == "blood" ]]; then
-        out="$("$TMP/blood-e2e" "${args[@]}" --server "$SERVER")"
+        out="$(timeout "${TIMEOUT_S}s" "$TMP/blood-e2e" "${args[@]}" --server "$SERVER")"
     else
-        out="$("$TMP/go-e2e" "${args[@]}" --server "$SERVER")"
+        out="$(timeout "${TIMEOUT_S}s" "$TMP/go-e2e" "${args[@]}" --server "$SERVER")"
     fi
     printf '%s\t%s\t%s\t%s\n' "$scenario" "$lang" "$round" "$out" >>"$RAW"
 }
 
-# Interleaved ABBA order to cancel drift between languages.
+# Interleaved alternating order (>=6 rounds per language) cancels drift between languages.
 for entry in "${SCENARIOS[@]}"; do
     name="${entry%%|*}"
     rest="${entry#*|}"
     read -r -a flags <<<"$rest"
-    echo "==> E2E $name (blood, go, go, blood)" >&2
-    run_one "$name" blood 1 "${flags[@]}"
-    run_one "$name" go 1 "${flags[@]}"
-    run_one "$name" go 2 "${flags[@]}"
-    run_one "$name" blood 2 "${flags[@]}"
+    echo "==> E2E $name (${ROUNDS} alternating rounds per language)" >&2
+    for ((round = 1; round <= ROUNDS; round++)); do
+        if (( round % 2 == 1 )); then
+            run_one "$name" blood "$round" "${flags[@]}"
+            run_one "$name" go "$round" "${flags[@]}"
+        else
+            run_one "$name" go "$round" "${flags[@]}"
+            run_one "$name" blood "$round" "${flags[@]}"
+        fi
+    done
 done
 
 echo "==> microbenchmarks: blood bench" >&2
@@ -117,6 +126,7 @@ export BENCH_NATS_VERSION="$(nats-server --version 2>&1 | head -n 1)"
 export BENCH_KERNEL="$(uname -srm)"
 export BENCH_BLOOD_CPU="${BLOOD_CPU:-native}"
 export BENCH_SCALE="$SCALE"
+export BENCH_ROUNDS="$ROUNDS"
 
 if [[ -n "$OUT" ]]; then
     python3 "$ROOT/bench/report.py" "$RAW" "$TMP/blood-micro.json" "$TMP/go-micro.txt" >"$OUT"

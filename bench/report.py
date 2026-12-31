@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from collections import defaultdict
+import statistics
 
 
 GO_BENCH_MAP = {
@@ -70,8 +71,19 @@ def load_e2e(path: str):
     return order, data
 
 
-def avg(vals: list[float]) -> float:
-    return sum(vals) / len(vals) if vals else 0.0
+def median(vals: list[float]) -> float:
+    return float(statistics.median(vals)) if vals else 0.0
+
+
+def mad(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    m = median(vals)
+    return float(statistics.median([abs(v - m) for v in vals]))
+
+
+def summary(vals: list[float]):
+    return median(vals), mad(vals)
 
 
 def fmt_num(x: float) -> str:
@@ -87,27 +99,31 @@ def fmt_num(x: float) -> str:
 
 
 def metric_rows(scenario: str, data):
-    # Emit rows: (metric label, blood value, go value, higher_is_better)
+    # Emit rows: (metric label, blood median, blood mad, go median, go mad, higher_is_better)
     b = data[scenario]["blood"]
     g = data[scenario]["go"]
 
-    def get(lang, key):
+    def get(lang, key, scale=1.0):
         d = b if lang == "blood" else g
-        return avg(d.get(key, []))
+        m, spread = summary(d.get(key, []))
+        return m / scale, spread / scale
 
     if "req_per_sec" in b or "req_per_sec" in g:
-        return [
-            ("req/s", get("blood", "req_per_sec"), get("go", "req_per_sec"), True),
-            ("p50 (µs)", get("blood", "p50_ns") / 1000.0, get("go", "p50_ns") / 1000.0, False),
-            ("p95 (µs)", get("blood", "p95_ns") / 1000.0, get("go", "p95_ns") / 1000.0, False),
-            ("p99 (µs)", get("blood", "p99_ns") / 1000.0, get("go", "p99_ns") / 1000.0, False),
-        ]
-    rows = [
-        ("msgs/s", get("blood", "msgs_per_sec"), get("go", "msgs_per_sec"), True),
-        ("MB/s", get("blood", "bytes_per_sec") / 1_048_576.0, get("go", "bytes_per_sec") / 1_048_576.0, True),
-    ]
-    if rows[1][1] == 0.0 and rows[1][2] == 0.0:
-        rows.pop()
+        br, brm = get("blood", "req_per_sec")
+        gr, grm = get("go", "req_per_sec")
+        rows = [("req/s", br, brm, gr, grm, True)]
+        for label, key in (("p50 (µs)", "p50_ns"), ("p95 (µs)", "p95_ns"), ("p99 (µs)", "p99_ns")):
+            bm, bmad = get("blood", key, 1000.0)
+            gm, gmad = get("go", key, 1000.0)
+            rows.append((label, bm, bmad, gm, gmad, False))
+        return rows
+    bm, bmad = get("blood", "msgs_per_sec")
+    gm, gmad = get("go", "msgs_per_sec")
+    rows = [("msgs/s", bm, bmad, gm, gmad, True)]
+    bm, bmad = get("blood", "bytes_per_sec", 1_048_576.0)
+    gm, gmad = get("go", "bytes_per_sec", 1_048_576.0)
+    if bm != 0.0 or gm != 0.0:
+        rows.append(("MB/s", bm, bmad, gm, gmad, True))
     return rows
 
 
@@ -176,19 +192,23 @@ def main() -> int:
     print(f"- nats-server: {os.environ.get('BENCH_NATS_VERSION', 'unknown')}")
     print(f"- E2E scale: {os.environ.get('BENCH_SCALE', '1')}")
     print()
-    print("Protocol: one local loopback nats-server; E2E runs interleaved ABBA (2 rounds per language, averaged);")
+    rounds = os.environ.get("BENCH_ROUNDS", "6")
+    print(f"Protocol: one local loopback nats-server; E2E runs interleaved alternating rounds ({rounds} per language, median ± MAD);")
     print("microbenchmarks use `blood bench --samples 5 --min-ms 40` and `go test -bench -benchmem -benchtime=250ms`.")
     print("For throughput rows, Blood/Go > 1 means Blood is faster; for latency rows, Blood/Go < 1 means Blood is faster.")
     print()
     print("## End-to-end (live nats-server, loopback)")
     print()
-    print("| Scenario | Metric | Blood (gnats) | Go (nats.go) | Blood/Go |")
+    print("| Scenario | Metric | Blood (gnats, median ± MAD) | Go (nats.go, median ± MAD) | Blood/Go |")
     print("| --- | --- | ---: | ---: | ---: |")
     for scenario in order:
-        for label, bval, gval, _higher in metric_rows(scenario, e2e):
+        for label, bval, bmad, gval, gmad, _higher in metric_rows(scenario, e2e):
             ratio = bval / gval if gval else 0.0
             ratio_text = f"{ratio:.2f}x" if gval else "—"
-            print(f"| {scenario} | {label} | {fmt_num(bval)} | {fmt_num(gval)} | {ratio_text} |")
+            print(
+                f"| {scenario} | {label} | {fmt_num(bval)} ± {fmt_num(bmad)} | "
+                f"{fmt_num(gval)} ± {fmt_num(gmad)} | {ratio_text} |"
+            )
     print()
     print("## Microbenchmarks (per operation, median ns/iter)")
     print()
