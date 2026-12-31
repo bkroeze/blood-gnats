@@ -17,6 +17,36 @@ pub enum HeaderError {
     MalformedLine,
     BadStatus,
     InvalidUtf8,
+    InvalidHeader,
+}
+
+priv fn hdr_key_valid(key: str) -> bool {
+    let b: [u8] = key
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 58u8 || c == 127u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn hdr_value_valid(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 10u8 || c == 13u8 || c == 0u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 /// Ordered multi-value header map. Keys compare ASCII case-insensitively.
@@ -110,7 +140,16 @@ pub fn Headers.set(mut h: Headers, key: str, value: str) {
 }
 
 /// Encodes the `NATS/1.0` block (status line, headers, terminating blank line).
-pub fn Headers.encode(h: Headers, mut out: std.bytes.Bytes, status_code: u16, status_desc: str) {
+/// Rejects header keys/values and status text that would inject CR/LF or malformed lines.
+pub fn Headers.encode(h: Headers, mut out: std.bytes.Bytes, status_code: u16, status_desc: str) fails { HeaderError } {
+    if !hdr_value_valid(status_desc) {
+        fail .InvalidHeader
+    }
+    for kv in h.entries {
+        if !hdr_key_valid(kv.0) || !hdr_value_valid(kv.1) {
+            fail .InvalidHeader
+        }
+    }
     out.push_str(HEADER_VERSION)
     if status_code != 0 {
         out.push_byte(32)
@@ -245,6 +284,9 @@ pub fn parse_headers(block: [u8]) -> ParsedHeaders fails { HeaderError } {
         let desc_to = hdr_trim_end(block, desc_from, line_end)
         if desc_from < desc_to {
             status_desc = hdr_slice_str(block, desc_from, desc_to)?
+            if !hdr_value_valid(status_desc) {
+                fail .MalformedLine
+            }
         }
     }
 
@@ -285,6 +327,9 @@ pub fn parse_headers(block: [u8]) -> ParsedHeaders fails { HeaderError } {
         let ve = hdr_trim_end(block, vs, le)
         let key = hdr_slice_str(block, ls, colon)?
         let value = hdr_slice_str(block, vs, ve)?
+        if !hdr_key_valid(key) || !hdr_value_valid(value) {
+            fail .MalformedLine
+        }
         headers.add(key, value)
         pos = nextp
     }

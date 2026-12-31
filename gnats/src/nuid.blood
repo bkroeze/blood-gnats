@@ -70,9 +70,10 @@ pub fn Nuid.step_into(mut n: Nuid, mut out: [u8; 22]) -> bool {
 
 /// Advances the sequence and writes the next 22-byte NUID into `out` without allocating.
 pub fn Nuid.next_into(mut n: Nuid, mut out: [u8; 22]) -> () needs { std.sys.Random } fails { std.os.Errno } {
-    n.seq = n.seq + 1
-    if n.seq >= NUID_MAX_SEQ {
+    if n.seq >= NUID_MAX_SEQ - 1u64 {
         nuid_randomize(mut n)?
+    } else {
+        n.seq = n.seq + 1u64
     }
     let i: u64 = 0
     while i < NUID_PRE_LEN {

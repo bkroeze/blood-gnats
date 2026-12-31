@@ -96,13 +96,23 @@ pub fn Sub.for_each(
     timeout_ms: u64,
     handler: (Msg) -> (),
 ) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline: u64 = if timeout_ms == 0 {
+        0u64
+    } else {
+        deadline_after_ns(std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    }
     let received: u64 = 0
     while max_msgs == 0 || received < max_msgs {
         if timeout_ms == 0 {
             let msg = Sub.next(mut s, mut c)?
             handler(msg)
         } else {
-            let res = try { Sub.next_timeout(mut s, mut c, timeout_ms * 1_000_000)? }
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let rem = deadline - now
+            let res = try { Sub.next_timeout(mut s, mut c, rem)? }
             match move res {
                 .Ok(msg) => handler(msg),
                 .Err(Error.Timeout(_)) => break,

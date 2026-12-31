@@ -65,3 +65,32 @@ test "NUID next_into allocates nothing" {
     assert a > 0 && b > 0
     }
 }
+
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _ = n
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+test "NUID next_into preserves rollover state when randomize fails" {
+    provide { FailingRandom } {
+        let n = Nuid.deterministic(NUID_MAX_SEQ - 1u64)
+        let out: [u8; 22] = [0u8; 22]
+        let res: Result<(), std.os.Errno> = try { n.next_into(mut out)? }
+        assert res is .Err(_)
+        assert n.seq == NUID_MAX_SEQ - 1u64
+    }
+}
+
+test "NUID next_into rolls over past max sequence" {
+    provide { std.sys.Random.Live } {
+        let n = Nuid.deterministic(NUID_MAX_SEQ - 1u64)
+        let out: [u8; 22] = [0u8; 22]
+        n.next_into(mut out)?
+        assert n.seq < NUID_MAX_SEQ
+        let s = std.text.from_utf8_slice(out)?
+        assert s.len() == NUID_LENGTH
+        assert nuid_test_is_base62(s)
+    }
+}

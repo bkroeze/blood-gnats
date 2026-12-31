@@ -14,6 +14,13 @@ priv fn micro_msg_wire(payload_len: u64) -> std.bytes.Bytes {
     out
 }
 
+priv fn bench_headers_encode_ok(h: gnats.Headers, mut out: std.bytes.Bytes) {
+    match try { h.encode(mut out, 0, "")? } {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+}
+
 priv fn micro_hmsg_wire(payload_len: u64) -> std.bytes.Bytes {
     let payload: Vec<u8> = []
     let i: u64 = 0
@@ -25,7 +32,7 @@ priv fn micro_hmsg_wire(payload_len: u64) -> std.bytes.Bytes {
     h.add("X-Bench", "one")
     h.add("Content-Type", "application/octet-stream")
     let block = std.bytes.Bytes.with_capacity(128)
-    h.encode(mut block, 0, "")
+    bench_headers_encode_ok(h, mut block)
     let out = std.bytes.Bytes.with_capacity(payload_len + 128)
     gnats.encode_hmsg(mut out, "bench.subject", 42, "", block.view_of(), payload.view_of())
     out
@@ -155,7 +162,7 @@ pub fn bench_hpub_encode_64(mut b: std.perf.Bencher) -> u64 {
     h.add("X-Bench", "one")
     h.add("Content-Type", "application/octet-stream")
     let block = std.bytes.Bytes.with_capacity(128)
-    h.encode(mut block, 0, "")
+    bench_headers_encode_ok(h, mut block)
     let tx = std.bytes.Bytes.with_capacity(2048)
     b.set_bytes_per_iter(payload.len() + block.len() + 48)
     let acc: u64 = 0
@@ -178,7 +185,7 @@ pub fn bench_headers_encode(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     while b.step() {
         out.clear()
-        h.encode(mut out, 0, "")
+        bench_headers_encode_ok(h, mut out)
         b.set_bytes_per_iter(out.len())
         acc = acc.wrapping_add(out.len())
     }
@@ -193,7 +200,7 @@ pub fn bench_headers_parse(mut b: std.perf.Bencher) -> u64 {
     h.add("X-Multi", "a")
     h.add("X-Multi", "b")
     let block = std.bytes.Bytes.with_capacity(512)
-    h.encode(mut block, 0, "")
+    bench_headers_encode_ok(h, mut block)
     let data = block.view_of().to_vec()
     let acc: u64 = 0
     while b.step() {

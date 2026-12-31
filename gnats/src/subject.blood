@@ -119,6 +119,26 @@ priv fn subj_tok_eq(p: [u8], pf: u64, pt: u64, s: [u8], sf: u64, st: u64) -> boo
     true
 }
 
+priv fn subj_tail_valid(b: [u8], from: u64, n: u64) -> bool {
+    if from >= n {
+        return false
+    }
+    let i = from
+    let tok_len: u64 = 0
+    while i < n {
+        if b[i] == DOT {
+            if tok_len == 0 {
+                return false
+            }
+            tok_len = 0
+        } else {
+            tok_len = tok_len + 1
+        }
+        i = i + 1
+    }
+    tok_len > 0
+}
+
 /// True when `subject` matches subscription `pattern` (`*` one token, `>` one or more tail tokens).
 pub fn subject_matches(pattern: str, subject: str) -> bool {
     let p: [u8] = pattern
@@ -139,8 +159,8 @@ pub fn subject_matches(pattern: str, subject: str) -> bool {
             return false
         }
         if p_last && p_len == 1 && p[pf] == GT {
-            // `>` matches one or more remaining tokens: at least one byte remains.
-            return si < sn
+            // `>` matches one or more well-formed remaining tokens.
+            return subj_tail_valid(s, si, sn)
         }
         if si >= sn {
             return false

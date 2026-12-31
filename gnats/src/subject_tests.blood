@@ -76,3 +76,14 @@ test "subject matching allocates nothing" {
     assert subject_hot_match("foo.>", "foo.bar.baz") == 1
     assert subject_hot_match("foo.*", "foo.bar.baz") == 0
 }
+
+test "subject_matches rejects malformed tail tokens after >" {
+    assert !subject_matches("a.>", "a..b")
+    assert !subject_matches("a.>", "a.b.")
+    assert !subject_matches("a.>", "a.")
+    assert !subject_matches(">", ".")
+    assert subject_matches("a.>", "a.b")
+    assert subject_matches("a.>", "a.b.c")
+    assert subject_matches(">", "a.b")
+    assert !subject_matches(">", "")
+}

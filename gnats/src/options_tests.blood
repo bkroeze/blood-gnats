@@ -91,7 +91,7 @@ test "resolve server lists and credentials" {
 test "CONNECT JSON includes options, creds, headers and escaping" {
     let url = parse_server_url("nats://user:pass@localhost:4222")?
     let opts = Options.default().with_name("my \"client\"")
-    let json = build_connect_json(opts, url, true)?
+    let json = build_connect_json(opts, url, true, false)?
     assert json.contains("\"verbose\":false")
     assert json.contains("\"protocol\":1")
     assert json.contains("\"headers\":true")
@@ -101,8 +101,12 @@ test "CONNECT JSON includes options, creds, headers and escaping" {
     assert json.contains("\"pass\":\"pass\"")
     assert json.contains("\"lang\":\"blood\"")
 
-    let no_hdr = build_connect_json(Options.default(), parse_server_url("nats://tok@localhost")?, false)?
+    let no_hdr = build_connect_json(Options.default(), parse_server_url("nats://tok@localhost")?, false, false)?
     assert no_hdr.contains("\"protocol\":0")
     assert !no_hdr.contains("\"headers\"")
     assert no_hdr.contains("\"auth_token\":\"tok\"")
+
+    let tls_json = build_connect_json(Options.default(), parse_server_url("tls://localhost")?, true, true)?
+    assert tls_json.contains("\"tls_required\":true")
+    assert json.contains("\"tls_required\":false")
 }

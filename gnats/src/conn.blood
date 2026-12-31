@@ -3,6 +3,8 @@ namespace gnats
 
 pub const MUX_SID: u64 = 1
 pub const GNATS_VERSION: str = "0.1.0"
+pub const MAX_PAYLOAD_BYTES_MAX: u64 = 64u64 * 1024u64 * 1024u64
+pub const SERVERS_MAX: u64 = 32u64
 
 /// Server INFO payload fields needed by the client.
 pub struct ServerInfo {
@@ -110,7 +112,12 @@ priv fn parse_server_info(json: str) -> ServerInfo fails { Error } {
     let cur = std.json.Cursor.new(bytes)
     let urls: Vec<str> = []
     let info: ServerInfo = try {
-        let max_payload = cur.u64_or("max_payload", 1048576)?
+        let max_payload_raw = cur.u64_or("max_payload", 1048576)?
+        let max_payload = if max_payload_raw > MAX_PAYLOAD_BYTES_MAX {
+            MAX_PAYLOAD_BYTES_MAX
+        } else {
+            max_payload_raw
+        }
         let port = cur.u64_or("port", 0)?
         let proto = cur.u64_or("proto", 0)?
         let conn_urls = cur.opt_field("connect_urls")?
@@ -341,6 +348,11 @@ priv fn conn_reconnect(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Cloc
         c.pings_out = 0
         c.tx_pos = 0
         c.tx_control = false
+        if c.tx.len() > 0u64 {
+            c.retry_pending.clear()
+            c.retry_pending.push_bytes(c.tx.view_of())
+            c.tx.clear()
+        }
         if c.opts.reconnect_wait_ms > 0 {
             let base = c.opts.reconnect_wait_ms
             let span = base / 4 + 1
@@ -462,13 +474,20 @@ priv fn flush_control(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock
     }
 }
 
+priv fn next_ping_deadline_ns(c: Conn) -> u64 {
+    if c.opts.ping_interval_ms == 0 {
+        return std.u64.MAX
+    }
+    let interval_ns = std.u64.saturating_mul(c.opts.ping_interval_ms, 1_000_000)
+    std.u64.saturating_add(c.last_ping_ns, interval_ns)
+}
+
 priv fn check_ping(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Net, std.sys.Poll } fails { Error } {
     if c.opts.ping_interval_ms == 0 {
         return
     }
-    let interval_ns = std.u64.saturating_mul(c.opts.ping_interval_ms, 1_000_000)
     let now = std.sys.Clock.now()
-    if now >= std.u64.saturating_add(c.last_ping_ns, interval_ns) {
+    if now >= next_ping_deadline_ns(c) {
         encode_ping(mut c.tx)
         c.last_ping_ns = now
         c.pings_out = c.pings_out + 1
@@ -481,6 +500,9 @@ priv fn check_ping(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, s
 
 priv fn merge_discovered_urls(mut servers: Vec<ServerUrl>, urls: Vec<str>) {
     for i in 0..urls.len() {
+        if servers.len() >= SERVERS_MAX {
+            return
+        }
         let u = urls[i]
         let parsed: Result<ServerUrl, Error> = try { parse_server_url(u)? }
         match move parsed {
@@ -576,42 +598,61 @@ priv fn drain_rx(mut c: Conn) -> u64 needs { std.sys.Clock } fails { Error } {
                     c.rx.consume(total)
                     count = count + 1
                 } else if kind is .Err {
-                    let raw = frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
-                    let msg = err_text(raw)
+                    let raw_res: Result<str, Error> = try {
+                        frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
+                    }
                     c.rx.consume(total)
+                    let raw = match move raw_res {
+                        .Ok(v) => v,
+                        .Err(e) => fail e,
+                    }
+                    let msg = err_text(raw)
                     fail Error.Server(msg)
                 } else if kind is .Info {
-                    let json = frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
+                    let json_res: Result<str, Error> = try {
+                        frame_slice_str(c.rx.view_of(), f.payload_from, f.payload_to)?
+                    }
                     c.rx.consume(total)
+                    let json = match move json_res {
+                        .Ok(v) => v,
+                        .Err(e) => fail e,
+                    }
                     let info = parse_server_info(json)?
                     apply_info(mut c, move info)
                     count = count + 1
                 } else {
-                    // MSG or HMSG
+                    // MSG or HMSG. Parse before consuming, then consume the frame
+                    // before returning any error so a bad frame cannot wedge rx.
                     let buf = c.rx.view_of()
-                    let subject = frame_slice_str(buf, f.subject_from, f.subject_to)?
-                    let reply = if f.has_reply {
-                        frame_slice_str(buf, f.reply_from, f.reply_to)?
-                    } else {
-                        ""
-                    }
-                    let payload = buf[f.payload_from..f.payload_to].to_vec()
-                    let headers = Headers.new()
-                    let status_code: u16 = 0
-                    let status_desc: str = ""
-                    if f.has_headers {
-                        let parsed: ParsedHeaders = try {
-                            parse_headers(buf[f.headers_from..f.headers_to])?
-                        } catch {
-                            herr => fail Error.Protocol("malformed NATS headers: ${std.text.show(herr)}")
+                    let msg_res: Result<Msg, Error> = try {
+                        let subject = frame_slice_str(buf, f.subject_from, f.subject_to)?
+                        let reply = if f.has_reply {
+                            frame_slice_str(buf, f.reply_from, f.reply_to)?
+                        } else {
+                            ""
                         }
-                        headers = move parsed.headers
-                        status_code = parsed.status_code
-                        status_desc = move parsed.status_desc
+                        let payload = buf[f.payload_from..f.payload_to].to_vec()
+                        let headers = Headers.new()
+                        let status_code: u16 = 0
+                        let status_desc: str = ""
+                        if f.has_headers {
+                            let parsed: ParsedHeaders = try {
+                                parse_headers(buf[f.headers_from..f.headers_to])?
+                            } catch {
+                                herr => fail Error.Protocol("malformed NATS headers: ${std.text.show(herr)}")
+                            }
+                            headers = move parsed.headers
+                            status_code = parsed.status_code
+                            status_desc = move parsed.status_desc
+                        }
+                        Msg { subject, reply, payload, headers, status_code, status_desc }
                     }
-                    let msg = Msg { subject, reply, payload, headers, status_code, status_desc }
-                    let sid = f.sid
                     c.rx.consume(total)
+                    let msg = match move msg_res {
+                        .Ok(m) => m,
+                        .Err(e) => fail e,
+                    }
+                    let sid = f.sid
                     conn_deliver(mut c, sid, move msg)
                     count = count + 1
                 }
@@ -653,7 +694,8 @@ priv fn handshake(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, st
     if c.opts.nkey_seed.len() > 0 && c.info.nonce.len() == 0 {
         fail Error.Auth("server did not provide an authentication nonce")
     }
-    let connect_json = build_connect_json_auth(c.opts, c.servers[c.server_idx], c.info.headers, c.info.nonce)?
+    let tls_on = Transport.is_tls(c.transport) || scheme == "tls" || scheme == "wss"
+    let connect_json = build_connect_json_auth(c.opts, c.servers[c.server_idx], c.info.headers, c.info.nonce, tls_on)?
     let mux = std.text.concat(c.inbox_prefix, ".*")
     let hs = std.bytes.Bytes.with_capacity(512)
     encode_connect(mut hs, connect_json)
@@ -862,12 +904,17 @@ pub fn Conn.flush(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, st
         fail Error.Closed
     }
     encode_ping(mut c.tx)
-    let target = c.pongs_received + 1
+    let target: u64 = c.pongs_received + 1
     c.retry_pending.clear()
     c.retry_pending.push_bytes(c.tx.view_of())
+    let reconnects_before = c.reconnects
     write_pending(mut c, deadline_after_ms(c.opts.write_timeout_ms))?
+    if c.reconnects != reconnects_before {
+        target = c.pongs_received + 1
+    }
     let deadline = deadline_after_ms(c.opts.flush_timeout_ms)
     while c.pongs_received < target {
+        let reconnects_seen = c.reconnects
         match read_some(mut c, deadline)? {
             .Data(_) => (),
             .Timeout => {
@@ -878,6 +925,9 @@ pub fn Conn.flush(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Clock, st
                 c.retry_pending.clear()
                 fail Error.Closed
             }
+        }
+        if c.reconnects != reconnects_seen {
+            target = c.pongs_received + 1
         }
         let _ = drain_rx(mut c)?
         flush_control(mut c)?
@@ -897,21 +947,48 @@ pub fn Conn.poll(
     }
     let count = drain_rx(mut c)?
     flush_control(mut c)?
-    check_ping(mut c)?
-    if count > 0 {
-        return count
-    }
-    if timeout_ns is .Some(t) {
-        if t == 0 {
-            return 0
-        }
-    }
     let deadline: u64 = match timeout_ns {
         .Some(t) => deadline_after_ns(t),
         .None => std.u64.MAX,
     }
-    while true {
+    let immediate = match timeout_ns {
+        .Some(0u64) => true,
+        _ => false,
+    }
+    if immediate {
         match read_some(mut c, deadline)? {
+            .Data(_) => {
+                count = count + drain_rx(mut c)?
+                flush_control(mut c)?
+                check_ping(mut c)?
+                flush_control(mut c)?
+                return count
+            }
+            .Timeout => (),
+            .Eof => fail Error.Closed,
+        }
+        check_ping(mut c)?
+        flush_control(mut c)?
+        return count
+    }
+    check_ping(mut c)?
+    flush_control(mut c)?
+    if count > 0 {
+        return count
+    }
+    while true {
+        let now = std.sys.Clock.now()
+        if deadline != std.u64.MAX && now >= deadline {
+            return 0
+        }
+        let ping_at = next_ping_deadline_ns(c)
+        let wait_until = if ping_at < deadline { ping_at } else { deadline }
+        if wait_until <= now {
+            check_ping(mut c)?
+            flush_control(mut c)?
+            continue
+        }
+        match read_some(mut c, wait_until)? {
             .Data(_) => {
                 count = count + drain_rx(mut c)?
                 if count > 0 {
@@ -919,7 +996,11 @@ pub fn Conn.poll(
                     return count
                 }
             }
-            .Timeout => return 0,
+            .Timeout => {
+                if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+                    return 0
+                }
+            }
             .Eof => fail Error.Closed,
         }
     }
@@ -949,7 +1030,11 @@ priv fn conn_publish_impl(
         encode_pub(mut c.tx, subject, reply, payload)
     } else {
         let hdr = std.bytes.Bytes.with_capacity(64)
-        headers.encode(mut hdr, 0, "")
+        let enc_res: Result<(), HeaderError> = try { headers.encode(mut hdr, 0, "")? }
+        match move enc_res {
+            .Ok(_) => (),
+            .Err(e) => fail Error.Config("invalid outgoing headers: ${std.text.show(e)}"),
+        }
         let total_len = hdr.len() + payload.len()
         if total_len > c.max_payload {
             fail Error.PayloadTooLarge
@@ -977,49 +1062,42 @@ pub fn Conn.publish_msg(
     conn_publish_impl(mut c, subject, reply, headers, payload)?
 }
 
+priv fn drain_connected(mut conn: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !conn.connected {
+        return
+    }
+    for i in 0..conn.subs.len() {
+        encode_unsub(mut conn.tx, conn.subs[i].sid, .None)
+    }
+    encode_ping(mut conn.tx)
+    let target = conn.pongs_received + 1
+    write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))?
+    let deadline = deadline_after_ms(conn.opts.flush_timeout_ms)
+    while conn.pongs_received < target {
+        let outcome = read_some_raw(mut conn, deadline)?
+        if outcome is .Data(_) {
+            let _ = drain_rx(mut conn)?
+            if conn.tx_control {
+                write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))?
+                conn.tx_control = false
+            }
+        } else {
+            break
+        }
+    }
+}
+
 /// Gracefully drains: flushes buffered commands, unsubscribes all subscriptions, waits for
 /// the server's PONG, then closes. Subscription channels remain readable for already-delivered
 /// messages until the receiver is closed.
-pub fn Conn.drain(move c: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+pub fn Conn.drain(move c: Conn) needs { tls.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
     let conn = c
-    if conn.connected {
-        for i in 0..conn.subs.len() {
-            encode_unsub(mut conn.tx, conn.subs[i].sid, .None)
-        }
-        encode_ping(mut conn.tx)
-        let target = conn.pongs_received + 1
-        let wrote: Result<(), Error> = try { write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))? }
-        match move wrote {
-            .Ok(_) => {
-                let deadline = deadline_after_ms(conn.opts.flush_timeout_ms)
-                while conn.pongs_received < target {
-                    let r: Result<ReadOutcome, Error> = try { read_some_raw(mut conn, deadline)? }
-                    match move r {
-                        .Ok(.Data(_)) => {
-                            let d: Result<u64, Error> = try { drain_rx(mut conn)? }
-                            match move d {
-                                .Ok(_) => (),
-                                .Err(_) => (),
-                            }
-                            if conn.tx_control {
-                                let w: Result<(), Error> = try { write_pending_raw(mut conn, deadline_after_ms(conn.opts.write_timeout_ms))? }
-                                match move w {
-                                    .Ok(_) => (),
-                                    .Err(_) => (),
-                                }
-                                conn.tx_control = false
-                            }
-                        }
-                        .Ok(.Timeout) => break,
-                        .Ok(.Eof) => break,
-                        .Err(_) => break,
-                    }
-                }
-            }
-            .Err(_) => (),
-        }
-    }
+    let outcome: Result<(), Error> = try { drain_connected(mut conn)? }
     Conn.close(move conn)
+    match move outcome {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
 }
 
 /// Closes the connection, releasing subscriptions, socket, poller, and inbox channel.

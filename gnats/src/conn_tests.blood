@@ -63,6 +63,7 @@ priv fn test_start_server_config(port: u16, config_path: str) -> TestServer need
     test_spawn_server(port, argv)?
 }
 
+
 test "connect handshake, publish, subscribe, headers and auto-unsub" {
     provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let srv = test_start_server([])?
@@ -410,16 +411,29 @@ test "pool failover reconnects, resubscribes, and flushes pending publishes" {
 
 test "ping timeout reconnects after max_pings_out is exceeded" {
     provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
-        let srv = test_start_server([])?
-        let port = srv.port()
-        defer srv.abort()
+        let tmp = std.test.TempDir.with_prefix("gnats-ping")?
+        defer tmp.close_quiet()
+        let pid_path = std.text.concat(tmp.path(), "/server.pid")
+        let srvA = test_start_server(["-P", pid_path.clone()])?
+        let portA = srvA.port()
+        defer srvA.abort()
+        let srvB = test_start_server([])?
+        let portB = srvB.port()
+        defer srvB.abort()
+        let url_list = std.text.concat(test_url(portA), std.text.concat(",", test_url(portB)))
         let opts = Options.default()
             .with_ping_interval_ms(10)
             .with_max_pings_out(1)
             .with_reconnect_wait_ms(5)
             .with_max_reconnect(20)
-        let c = connect(test_url(port), opts)?
+        let c = connect(url_list, opts)?
         defer Conn.close(move c)
+        assert Conn.current_server_url(c).contains(std.text.show(portA.to_u64()))
+        let pid_bytes = std.sys.Fs.read_regular_bounded(pid_path, 64)?
+        let pid_text = std.text.from_utf8_slice(pid_bytes.view_of())?
+        let pid = std.num.parse_u64(pid_text.trim())?
+        // SIGSTOP server A so it stays connected but stops answering PING.
+        std.sys.Process.kill(pid, 19i32)?
         let until_first = std.u64.saturating_add(std.sys.Clock.now(), 20_000_000)
         while std.sys.Clock.now() < until_first {
             ()
@@ -433,6 +447,7 @@ test "ping timeout reconnects after max_pings_out is exceeded" {
         let _ = Conn.poll(mut c, .Some(0))?
         assert Conn.reconnects(c) >= 1
         assert Conn.is_connected(c)
+        assert Conn.current_server_url(c).contains(std.text.show(portB.to_u64()))
         let s = Conn.subscribe(mut c, "after.ping")?
         let r: Result<(), Error> = try {
             Conn.publish(mut c, "after.ping", b"ok")?
@@ -477,7 +492,7 @@ test "graceful drain flushes publishes and delivers queued messages before closi
                 fail e
             }
         }
-        Conn.drain(move c)
+        let drain_res: Result<(), Error> = try { Conn.drain(move c)? }
         let got: u64 = 0
         while true {
             match Sub.try_next(sub) {
@@ -488,6 +503,10 @@ test "graceful drain flushes publishes and delivers queued messages before closi
         assert got == 3
         assert Sub.is_closed(sub)
         Sub.close(move sub)
+        match move drain_res {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
     }
 }
 
@@ -948,5 +967,209 @@ test "wait_ready retries after an interrupted poll wait" {
         let events: Vec<std.sys.PollEvent> = []
         let deadline = std.u64.saturating_add(std.sys.Clock.now(), 1_000_000u64)
         assert wait_ready(mut poll, mut events, fd, true, deadline)?
+    }
+}
+
+test "flush after reconnect waits for a PONG on the new connection" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srvA = test_start_server([])?
+        let srvB_res: Result<TestServer, std.sys.IoError> = try { test_start_server([])? }
+        let srvB = match move srvB_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                srvA.abort()
+                fail e
+            }
+        }
+        defer srvB.abort()
+        let portA = srvA.port()
+        let portB = srvB.port()
+        let url_list = std.text.concat(test_url(portA), std.text.concat(",", test_url(portB)))
+        let opts = Options.default()
+            .with_reconnect_wait_ms(5)
+            .with_max_reconnect(50)
+            .with_flush_timeout_ms(500)
+        let c_res: Result<Conn, Error> = try { connect(url_list, opts)? }
+        let c = match move c_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                srvA.abort()
+                fail e
+            }
+        }
+        defer Conn.close(move c)
+        let pre: Result<(), Error> = try {
+            Conn.flush(mut c)?
+            Conn.flush(mut c)?
+            ()
+        }
+        match move pre {
+            .Ok(_) => (),
+            .Err(e) => {
+                srvA.abort()
+                fail e
+            },
+        }
+        srvA.abort()
+        let post: Result<(), Error> = try { Conn.flush(mut c)? }
+        match move post {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        assert Conn.reconnects(c) >= 1
+        assert Conn.is_connected(c)
+        assert Conn.current_server_url(c).contains(std.text.show(portB.to_u64()))
+    }
+}
+
+test "poll with zero timeout performs a non-blocking socket read" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        let srv = test_start_server([])?
+        let port = srv.port()
+        defer srv.abort()
+        let c = connect(test_url(port), Options.default())?
+        defer Conn.close(move c)
+        let c2 = connect(test_url(port), Options.default())?
+        defer Conn.close(move c2)
+        let sub = Conn.subscribe(mut c, "poll.zero")?
+        defer Sub.close(move sub)
+        Conn.flush(mut c)?
+        Conn.publish(mut c2, "poll.zero", b"x")?
+        Conn.flush(mut c2)?
+        let got: u64 = 0
+        let spin: u64 = 0
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000)
+        while got == 0 && std.sys.Clock.now() < deadline && spin < 1_000_000u64 {
+            let _ = Conn.poll(mut c, .Some(0))?
+            spin = spin + 1u64
+            while true {
+                match Sub.try_next(sub) {
+                    .Some(m) => {
+                        assert m.payload == b"x"
+                        got = got + 1
+                    }
+                    .None => break,
+                }
+            }
+        }
+        assert got == 1
+    }
+}
+
+test "server INFO clamps max payload and discovered server list is bounded" {
+    let huge = parse_server_info("{\"max_payload\":18446744073709551615}")?
+    assert huge.max_payload == MAX_PAYLOAD_BYTES_MAX
+    let ok = parse_server_info("{\"max_payload\":1048576}")?
+    assert ok.max_payload == 1048576u64
+    let list = resolve_servers("nats://127.0.0.1:4222", Options.default())?
+    let urls: Vec<str> = []
+    let i: u64 = 0
+    while i < 100u64 {
+        urls.push(std.text.concat("127.0.0.1:", std.text.show(5000u64 + i)))
+        i = i + 1u64
+    }
+    merge_discovered_urls(mut list, urls)
+    assert list.len() == SERVERS_MAX
+}
+
+priv fn fake_hmsg_wedge_server(port: u16, ready: std.sync.Channel<u64>) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = ready.send(1u64)
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, b"INFO {\"server_id\":\"F1\",\"max_payload\":1048576,\"proto\":1,\"headers\":true}\r\n")?
+    let inb = std.bytes.Bytes.with_capacity(1024)
+    let saw_ping = false
+    while !saw_ping {
+        let n = std.sys.Net.recv_upto(fd, mut inb, 1024)?
+        if n == 0 {
+            return 1u64
+        }
+        let b = inb.view_of()
+        if std.bytes.find(b, 0, b.len(), b"PING\r\n") < b.len() {
+            saw_ping = true
+        }
+    }
+    std.sys.Net.send(fd, b"PONG\r\n")?
+    let saw_sub = false
+    while !saw_sub {
+        let n = std.sys.Net.recv_upto(fd, mut inb, 1024)?
+        if n == 0 {
+            return 2u64
+        }
+        let b = inb.view_of()
+        if std.bytes.find(b, 0, b.len(), b"SUB gut ") < b.len() {
+            saw_sub = true
+        }
+    }
+    let hb = std.bytes.Bytes.with_capacity(64)
+    hb.push_str("NATS/1.0\r\nBad Key: v\r\n\r\n")
+    let wire = std.bytes.Bytes.with_capacity(128)
+    wire.push_str("HMSG gut 2 ")
+    wire.push_u64(hb.len())
+    wire.push_byte(32u8)
+    wire.push_u64(hb.len() + 2u64)
+    wire.push_str("\r\n")
+    wire.push_bytes(hb.view_of())
+    wire.push_str("ok\r\n")
+    encode_msg(mut wire, "gut", 2u64, "", b"good")
+    std.sys.Net.send(fd, wire.view_of())?
+    0u64
+}
+
+priv fn hmsg_wedge_client(port: u16) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let c = connect(test_url(port), Options.default())?
+    defer Conn.close(move c)
+    let sub = Conn.subscribe(mut c, "gut")?
+    defer Sub.close(move sub)
+    let first: Result<u64, Error> = try { Conn.poll(mut c, .Some(1_000_000_000))? }
+    match move first {
+        .Err(Error.Protocol(_)) => (),
+        .Err(e) => fail e,
+        .Ok(_) => fail Error.Protocol("malformed HMSG did not fail"),
+    }
+    let second: Result<u64, Error> = try { Conn.poll(mut c, .Some(1_000_000_000))? }
+    match move second {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match Sub.try_next(sub) {
+        .Some(m) => {
+            if m.payload != b"good" {
+                fail Error.Protocol("unexpected payload after malformed HMSG")
+            }
+            0u64
+        }
+        .None => fail Error.Protocol("valid MSG was not delivered after malformed HMSG"),
+    }
+}
+
+@timeout(ms: 5000)
+test "malformed HMSG frame is consumed before failing so the following MSG delivers" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let port = test_pick_port()?
+        let ready = std.sync.Channel.new<u64>(1)
+        let status: u64 = scope {
+            let t = fork {
+                let res: Result<u64, std.sys.IoError> = try { fake_hmsg_wedge_server(port, ready)? }
+                match move res {
+                    .Ok(v) => v,
+                    .Err(_) => 9u64,
+                }
+            }
+            match ready.recv_timeout(2_000_000_000) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let client_res: Result<u64, Error> = try { hmsg_wedge_client(port)? }
+            let joined = std.tasks.Task.join(move t).ok() ?? 9u64
+            match move client_res {
+                .Ok(v) => if v == 0u64 && joined == 0u64 { 0u64 } else { 100u64 + v + joined },
+                .Err(_) => 200u64 + joined,
+            }
+        }
+        std.sync.Channel.release(move ready)
+        assert status == 0
     }
 }

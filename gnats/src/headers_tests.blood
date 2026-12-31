@@ -48,7 +48,7 @@ test "encode and parse header block round-trip" {
     h.add("X-A", "one")
     h.add("X-A", "two")
     let out = std.bytes.Bytes.new()
-    h.encode(mut out, STATUS_TIMEOUT, "Request Timeout")
+    h.encode(mut out, STATUS_TIMEOUT, "Request Timeout")?
     let text = std.text.from_utf8_slice(out.view_of())?
     assert text == "NATS/1.0 408 Request Timeout\r\nContent-Type: text/plain\r\nX-A: one\r\nX-A: two\r\n\r\n"
     let p = parse_headers(out.view_of())?
@@ -92,4 +92,38 @@ priv fn hdr_hot_parse(block: [u8]) -> u16 {
 test "headerless status block parse allocates nothing" {
     let block = b"NATS/1.0 503 No Responders\r\n\r\n"
     assert hdr_hot_parse(block) == STATUS_NO_RESPONDERS
+}
+
+test "header encode and parse reject CRLF injection and malformed keys" {
+    let bad_key = Headers.new()
+    bad_key.add("Bad Key", "v")
+    let out1 = std.bytes.Bytes.with_capacity(64)
+    match try { bad_key.encode(mut out1, 0, "")? } {
+        .Err(HeaderError.InvalidHeader) => assert true,
+        _ => assert false,
+    }
+    let bad_value = Headers.new()
+    bad_value.add("X-Test", "a\r\nNats-Msg-Id: injected")
+    let out2 = std.bytes.Bytes.with_capacity(64)
+    match try { bad_value.encode(mut out2, 0, "")? } {
+        .Err(HeaderError.InvalidHeader) => assert true,
+        _ => assert false,
+    }
+    let bad_colon = Headers.new()
+    bad_colon.add("A:B", "v")
+    let out3 = std.bytes.Bytes.with_capacity(64)
+    match try { bad_colon.encode(mut out3, 0, "")? } {
+        .Err(HeaderError.InvalidHeader) => assert true,
+        _ => assert false,
+    }
+    let bad_block = b"NATS/1.0\r\nBad Key: v\r\n\r\n"
+    match try { parse_headers(bad_block)? } {
+        .Err(HeaderError.MalformedLine) => assert true,
+        _ => assert false,
+    }
+    let crlf_value = b"NATS/1.0\r\nX-Test: a\rb\r\n\r\n"
+    match try { parse_headers(crlf_value)? } {
+        .Err(HeaderError.MalformedLine) => assert true,
+        _ => assert false,
+    }
 }

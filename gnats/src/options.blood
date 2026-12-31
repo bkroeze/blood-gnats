@@ -422,10 +422,12 @@ pub fn resolve_credentials(opts: Options, url: ServerUrl) -> Credentials {
 }
 
 /// Builds `CONNECT` with user/pass/token authentication (no NKey/JWT signing).
-pub fn build_connect_json(opts: Options, url: ServerUrl, server_headers: bool) -> str fails { Error } {
+priv fn build_connect_json(opts: Options, url: ServerUrl, server_headers: bool, tls_required: bool) -> str fails { Error } {
     let creds = resolve_credentials(opts, url)
     let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":")
+    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":")
+    if tls_required { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"name\":")
     opts_push_json_str(mut out, opts.name)
     out.push_str(",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":")
     if server_headers { out.push_str("1") } else { out.push_str("0") }
@@ -453,14 +455,15 @@ pub fn build_connect_json(opts: Options, url: ServerUrl, server_headers: bool) -
 }
 
 /// Builds `CONNECT` including NKey/JWT authentication fields when configured.
-pub fn build_connect_json_auth(
+priv fn build_connect_json_auth(
     opts: Options,
     url: ServerUrl,
     server_headers: bool,
     nonce: str,
+    tls_required: bool,
 ) -> str needs { crypto.Crypto } fails { Error } {
     if opts.nkey_seed.len() == 0 {
-        return build_connect_json(opts, url, server_headers)?
+        return build_connect_json(opts, url, server_headers, tls_required)?
     }
     let nk = decode_nkey_seed(opts.nkey_seed)?
     if nk.key_type != .User {
@@ -469,7 +472,9 @@ pub fn build_connect_json_auth(
     let sig = nkey_sign(opts.nkey_seed, nonce)?
     let creds = resolve_credentials(opts, url)
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":")
+    out.push_str("{\"verbose\":false,\"pedantic\":false,\"tls_required\":")
+    if tls_required { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"name\":")
     opts_push_json_str(mut out, opts.name)
     out.push_str(",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":")
     if server_headers { out.push_str("1") } else { out.push_str("0") }

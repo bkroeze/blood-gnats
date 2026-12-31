@@ -318,6 +318,7 @@ pub fn nkey_sign(seed_str: str, message: [u8]) -> NKeySignature needs { crypto.C
         .Ok(k) => k,
         .Err(e) => fail Error.Auth("crypto backend rejected Ed25519 seed: ${std.text.show(e)}"),
     }
+    std.mem.volatile_zero(mut nk.seed)
     let sig_res: Result<crypto.ed25519.Signature, crypto.Error> = try { parsed.sign(message)? }
     parsed.wipe()
     let sig = match sig_res {

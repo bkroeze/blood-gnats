@@ -150,7 +150,7 @@ test "parse HMSG carries headers and payload" {
     let h = Headers.new()
     h.add("X-Test", "one")
     h.add("X-Test", "two")
-    h.encode(mut hdrs, 0, "")
+    h.encode(mut hdrs, 0, "")?
     encode_hmsg(mut wire, "svc.events", 3, "_INBOX.r", hdrs.view_of(), b"payload")
     let data: [u8] = wire.view_of()
     match parse_frame(data, 1024) {
@@ -176,7 +176,7 @@ test "parse HMSG without reply" {
     let hdrs = std.bytes.Bytes.new()
     let h = Headers.new()
     h.add("X-No-Reply", "yes")
-    h.encode(mut hdrs, 0, "")
+    h.encode(mut hdrs, 0, "")?
     encode_hmsg(mut wire, "svc.only", 5, "", hdrs.view_of(), b"data")
     let data: [u8] = wire.view_of()
     match parse_frame(data, 1024) {
@@ -202,7 +202,7 @@ test "arbitrary TCP chunk splits parse identically" {
     let hdrs = std.bytes.Bytes.new()
     let h = Headers.new()
     h.add("A", "B")
-    h.encode(mut hdrs, 0, "")
+    h.encode(mut hdrs, 0, "")?
     encode_hmsg(mut wire, "x.y", 2, "reply.1", hdrs.view_of(), b""
     )
     encode_msg(mut wire, "x.y", 2, "", b"")
