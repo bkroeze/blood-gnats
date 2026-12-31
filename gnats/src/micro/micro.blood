@@ -144,7 +144,10 @@ pub fn MicroService.new(name: str, version: str, description: str) -> MicroServi
     let rbytes: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(12)? }
     let raw: Vec<u8> = match move rbytes {
         .Ok(v) => v,
-        .Err(_) => [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].to_vec(),
+        .Err(e) => fail Error.Io("failed to generate micro service ID: ${std.text.show(e)}"),
+    }
+    if raw.len() < 12 {
+        fail Error.Io("insufficient random bytes for micro service ID")
     }
     let id = std.enc.hex_str(raw.view_of())
     MicroService {
@@ -378,30 +381,30 @@ pub fn micro_serve(
     svc: MicroService,
     timeout_ms: u64,
 ) -> MicroServer needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let p_root = Conn.subscribe_with(mut c, micro_target_subject("PING", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)?
+    let p_root = Conn.subscribe_with(mut c, micro_target_subject("PING", "", ""), "", 0, 64)?
 
-    let r_p_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_p_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, ""), "", 0, 64)? }
     let p_name = match move r_p_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); fail e } }
 
-    let r_p_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_p_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name, svc.id), "", 0, 64)? }
     let p_id = match move r_p_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); fail e } }
 
-    let r_i_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_i_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", "", ""), "", 0, 64)? }
     let i_root = match move r_i_root { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); fail e } }
 
-    let r_i_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_i_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, ""), "", 0, 64)? }
     let i_name = match move r_i_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); fail e } }
 
-    let r_i_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_i_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name, svc.id), "", 0, 64)? }
     let i_id = match move r_i_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); fail e } }
 
-    let r_s_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_s_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", "", ""), "", 0, 64)? }
     let s_root = match move r_s_root { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); fail e } }
 
-    let r_s_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_s_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, ""), "", 0, 64)? }
     let s_name = match move r_s_name { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); Conn.unsubscribe_quiet(mut c, move s_root); fail e } }
 
-    let r_s_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, svc.id), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let r_s_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name, svc.id), "", 0, 64)? }
     let s_id = match move r_s_id { .Ok(v) => v, .Err(e) => { Conn.unsubscribe_quiet(mut c, move p_root); Conn.unsubscribe_quiet(mut c, move p_name); Conn.unsubscribe_quiet(mut c, move p_id); Conn.unsubscribe_quiet(mut c, move i_root); Conn.unsubscribe_quiet(mut c, move i_name); Conn.unsubscribe_quiet(mut c, move i_id); Conn.unsubscribe_quiet(mut c, move s_root); Conn.unsubscribe_quiet(mut c, move s_name); fail e } }
 
     let _ = timeout_ms
@@ -427,6 +430,18 @@ pub fn micro_reply_payload(mut c: Conn, req: Msg, payload: str) -> () needs { cr
     }
 }
 
+priv fn micro_header_value_valid(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 13 || b[i] == 10 || b[i] == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
 pub fn micro_reply_error(
     mut c: Conn,
     req: Msg,
@@ -435,6 +450,9 @@ pub fn micro_reply_error(
 ) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     if req.reply.len() == 0 {
         return
+    }
+    if !micro_header_value_valid(error_text) || !micro_header_value_valid(code) {
+        fail Error.Config("micro error headers must not contain CR, LF, or NUL")
     }
     let h = Headers.new()
     h.set(MICRO_ERROR_HEADER, error_text)
@@ -493,11 +511,11 @@ pub fn MicroServer.respond(
     error_text: str,
 ) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     if error_text.len() > 0 {
-        srv.svc.record_request(endpoint_name, elapsed_ns, error_text)?
         micro_reply_error(mut c, req, "500", error_text)?
+        srv.svc.record_request(endpoint_name, elapsed_ns, error_text)?
     } else {
-        srv.svc.record_request(endpoint_name, elapsed_ns, "")?
         micro_reply_payload(mut c, req, payload)?
+        srv.svc.record_request(endpoint_name, elapsed_ns, "")?
     }
 }
 
@@ -584,6 +602,12 @@ pub fn micro_discover(
             let nres: Result<Msg, Error> = try { Sub.next_timeout(mut sub, mut c, 150_000_000)? }
             match move nres {
                 .Ok(m) => {
+                    if m.status_code == STATUS_NO_RESPONDERS {
+                        break
+                    }
+                    if m.status_code != 0 {
+                        continue
+                    }
                     out.push(std.text.from_utf8_lossy(m.payload.view_of()))
                     let now = std.sys.Clock.now()
                     if now >= deadline {
@@ -640,6 +664,12 @@ priv fn micro_discover_first(
             let nres: Result<Msg, Error> = try { Sub.next_timeout(mut sub, mut c, rem)? }
             match move nres {
                 .Ok(m) => {
+                    if m.status_code == STATUS_NO_RESPONDERS {
+                        break
+                    }
+                    if m.status_code != 0 {
+                        continue
+                    }
                     out = .Some(std.text.from_utf8_lossy(m.payload.view_of()))
                     break
                 }

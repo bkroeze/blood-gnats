@@ -152,3 +152,110 @@ test "Micro service discovery, groups, stats, and error headers" {
         }
     }
 }
+
+priv fn micro_multi_task(url: str, ready: std.sync.Channel<u64>) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let sc: Result<Conn, Error> = try { connect(url, Options.default())? }
+    let c = match move sc {
+        .Ok(v) => v,
+        .Err(_) => return 1u64,
+    }
+    let svc_res: Result<MicroService, Error> = try {
+        let s = MicroService.new("MultiSvc", "1.0.0", "multi")?
+        s
+    }
+    let svc = match move svc_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            Conn.close(move c)
+            return 2u64
+        }
+    }
+    let srv_res: Result<MicroServer, Error> = try { micro_serve(mut c, svc, 2000)? }
+    let srv = match move srv_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            Conn.close(move c)
+            return 3u64
+        }
+    }
+    ready.send(1)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 2_500_000_000)
+    while std.sys.Clock.now() < deadline {
+        match try { MicroServer.serve_one(mut srv, mut c, 30)? } {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+    MicroServer.close(move srv, mut c)
+    Conn.close(move c)
+    0u64
+}
+
+test "Micro discovery reaches all instances and treats 503 as no responders" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (port, child) = micro_test_start_server()?
+        defer std.sys.IoChild.abort(move child)
+        let url = "nats://127.0.0.1:${port}"
+        let c = connect(url, Options.default())?
+        defer Conn.close(move c)
+
+        let none = micro_discover(mut c, "PING", "NoSvc", "", 250)?
+        assert none.len() == 0
+        let ping_res: Result<MicroPingResponse, Error> = try { micro_ping(mut c, "NoSvc", "", 250)? }
+        match ping_res {
+            .Err(Error.NoResponders) => assert true,
+            _ => assert false,
+        }
+
+        let req = Msg {
+            subject: "svc.bad",
+            reply: "svc.reply",
+            payload: [],
+            headers: Headers.new(),
+            status_code: 0,
+            status_desc: "",
+        }
+        let bad_header: Result<(), Error> = try { micro_reply_error(mut c, req, "500", "bad\r\nheader")? }
+        match bad_header {
+            .Err(Error.Config(_)) => assert true,
+            _ => assert false,
+        }
+
+        let ready1 = std.sync.Channel.new<u64>(1)
+        let ready2 = std.sync.Channel.new<u64>(1)
+        let outcome: (Result<(), Error>, u64, u64) = scope {
+            let t1 = fork { micro_multi_task(url.clone(), ready1) }
+            let t2 = fork { micro_multi_task(url.clone(), ready2) }
+            match ready1.recv_timeout(4_000_000_000) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            match ready2.recv_timeout(4_000_000_000) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let body: Result<(), Error> = try {
+                let all: Vec<str> = []
+                let attempts: u64 = 0
+                while attempts < 6u64 && all.len() < 2u64 {
+                    all = micro_discover(mut c, "PING", "MultiSvc", "", 250)?
+                    attempts = attempts + 1u64
+                }
+                assert all.len() == 2
+                let p = micro_ping(mut c, "MultiSvc", "", 1500)?
+                assert p.name == "MultiSvc"
+                ()
+            }
+            let j1: u64 = std.tasks.Task.join(move t1).ok() ?? 9u64
+            let j2: u64 = std.tasks.Task.join(move t2).ok() ?? 9u64
+            (body, j1, j2)
+        }
+        std.sync.Channel.release(move ready1)
+        std.sync.Channel.release(move ready2)
+        assert outcome.1 == 0 && outcome.2 == 0
+        match outcome.0 {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
