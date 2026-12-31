@@ -1,0 +1,285 @@
+/// Blood microbenchmarks for gnats wire protocol, headers, NUID, and subject matching.
+/// Run with `blood bench bench`.
+namespace bench
+
+priv fn micro_msg_wire(payload_len: u64) -> std.bytes.Bytes {
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < payload_len {
+        payload.push((i % 251).to_u8())
+        i = i + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(payload_len + 64)
+    gnats.encode_msg(mut out, "bench.subject", 42, "", payload.view_of())
+    out
+}
+
+priv fn micro_hmsg_wire(payload_len: u64) -> std.bytes.Bytes {
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < payload_len {
+        payload.push((i % 251).to_u8())
+        i = i + 1
+    }
+    let h = gnats.Headers.new()
+    h.add("X-Bench", "one")
+    h.add("Content-Type", "application/octet-stream")
+    let block = std.bytes.Bytes.with_capacity(128)
+    h.encode(mut block, 0, "")
+    let out = std.bytes.Bytes.with_capacity(payload_len + 128)
+    gnats.encode_hmsg(mut out, "bench.subject", 42, "", block.view_of(), payload.view_of())
+    out
+}
+
+priv fn micro_payload(len: u64) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        payload.push((i % 251).to_u8())
+        i = i + 1
+    }
+    payload
+}
+
+pub fn bench_msg_parse_64(mut b: std.perf.Bencher) -> u64 {
+    let wire = micro_msg_wire(64)
+    b.set_bytes_per_iter(wire.len())
+    let acc: u64 = 0
+    while b.step() {
+        match gnats.parse_frame(wire.view_of(), 1048576) {
+            .Frame(f) => acc = acc.wrapping_add(f.sid).wrapping_add(f.total).wrapping_add(f.payload_to),
+            _ => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_msg_parse_1k(mut b: std.perf.Bencher) -> u64 {
+    let wire = micro_msg_wire(1024)
+    b.set_bytes_per_iter(wire.len())
+    let acc: u64 = 0
+    while b.step() {
+        match gnats.parse_frame(wire.view_of(), 1048576) {
+            .Frame(f) => acc = acc.wrapping_add(f.sid).wrapping_add(f.total).wrapping_add(f.payload_to),
+            _ => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_msg_parse_batch100(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.Bytes.with_capacity(100 * 80)
+    let payload = micro_payload(64)
+    let i: u64 = 0
+    while i < 100 {
+        gnats.encode_msg(mut wire, "bench.subject", 42 + i, "", payload.view_of())
+        i = i + 1
+    }
+    b.set_bytes_per_iter(wire.len())
+    let acc: u64 = 0
+    let data = wire.view_of()
+    while b.step() {
+        let off: u64 = 0
+        while off < data.len() {
+            match gnats.parse_frame(data[off..data.len()], 1048576) {
+                .Frame(f) => {
+                    if f.total == 0 { break }
+                    acc = acc.wrapping_add(f.sid).wrapping_add(f.total)
+                    off = off + f.total
+                }
+                _ => {
+                    acc = acc.wrapping_add(1)
+                    break
+                }
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_hmsg_parse_64(mut b: std.perf.Bencher) -> u64 {
+    let wire = micro_hmsg_wire(64)
+    b.set_bytes_per_iter(wire.len())
+    let acc: u64 = 0
+    while b.step() {
+        match gnats.parse_frame(wire.view_of(), 1048576) {
+            .Frame(f) => acc = acc.wrapping_add(f.headers_to - f.headers_from).wrapping_add(f.payload_to - f.payload_from).wrapping_add(f.sid),
+            _ => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_hmsg_parse_1k(mut b: std.perf.Bencher) -> u64 {
+    let wire = micro_hmsg_wire(1024)
+    b.set_bytes_per_iter(wire.len())
+    let acc: u64 = 0
+    while b.step() {
+        match gnats.parse_frame(wire.view_of(), 1048576) {
+            .Frame(f) => acc = acc.wrapping_add(f.headers_to - f.headers_from).wrapping_add(f.payload_to - f.payload_from).wrapping_add(f.sid),
+            _ => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_pub_encode_64(mut b: std.perf.Bencher) -> u64 {
+    let payload = micro_payload(64)
+    let tx = std.bytes.Bytes.with_capacity(2048)
+    b.set_bytes_per_iter(payload.len() + 32)
+    let acc: u64 = 0
+    while b.step() {
+        tx.clear()
+        gnats.encode_pub(mut tx, "bench.subject", "", payload.view_of())
+        acc = acc.wrapping_add(tx.len())
+    }
+    acc
+}
+
+pub fn bench_pub_encode_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload = micro_payload(1024)
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    b.set_bytes_per_iter(payload.len() + 32)
+    let acc: u64 = 0
+    while b.step() {
+        tx.clear()
+        gnats.encode_pub(mut tx, "bench.subject", "", payload.view_of())
+        acc = acc.wrapping_add(tx.len())
+    }
+    acc
+}
+
+pub fn bench_hpub_encode_64(mut b: std.perf.Bencher) -> u64 {
+    let payload = micro_payload(64)
+    let h = gnats.Headers.new()
+    h.add("X-Bench", "one")
+    h.add("Content-Type", "application/octet-stream")
+    let block = std.bytes.Bytes.with_capacity(128)
+    h.encode(mut block, 0, "")
+    let tx = std.bytes.Bytes.with_capacity(2048)
+    b.set_bytes_per_iter(payload.len() + block.len() + 48)
+    let acc: u64 = 0
+    while b.step() {
+        tx.clear()
+        gnats.encode_hpub(mut tx, "bench.subject", "", block.view_of(), payload.view_of())
+        acc = acc.wrapping_add(tx.len())
+    }
+    acc
+}
+
+pub fn bench_headers_encode(mut b: std.perf.Bencher) -> u64 {
+    let h = gnats.Headers.new()
+    h.add("X-Bench", "one")
+    h.add("X-Trace", "0123456789abcdef")
+    h.add("Content-Type", "application/octet-stream")
+    h.add("X-Multi", "a")
+    h.add("X-Multi", "b")
+    let out = std.bytes.Bytes.with_capacity(512)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        h.encode(mut out, 0, "")
+        b.set_bytes_per_iter(out.len())
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_headers_parse(mut b: std.perf.Bencher) -> u64 {
+    let h = gnats.Headers.new()
+    h.add("X-Bench", "one")
+    h.add("X-Trace", "0123456789abcdef")
+    h.add("Content-Type", "application/octet-stream")
+    h.add("X-Multi", "a")
+    h.add("X-Multi", "b")
+    let block = std.bytes.Bytes.with_capacity(512)
+    h.encode(mut block, 0, "")
+    let data = block.view_of().to_vec()
+    let acc: u64 = 0
+    while b.step() {
+        match try { gnats.parse_headers(data.view_of())? } {
+            .Ok(p) => acc = acc.wrapping_add(p.headers.len()).wrapping_add(p.status_code.to_u64()),
+            .Err(_) => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_nuid_next(mut b: std.perf.Bencher) -> u64 {
+    let n = gnats.Nuid.deterministic(0)
+    let out: [u8; 22] = [0u8; 22]
+    let acc: u64 = 0
+    while b.step() {
+        let ok = gnats.Nuid.step_into(mut n, mut out)
+        if ok {
+            acc = acc.wrapping_add((out[0] ^ out[21]).to_u64())
+        } else {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_subject_match_literal(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if gnats.subject_matches("bench.subject", "bench.subject") {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_subject_match_wildcard(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if gnats.subject_matches("bench.*.events.>", "bench.alpha.events.one.two.three") {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_subject_validate(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if gnats.valid_sub_subject("bench.*.events.>") {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+test "micro hot paths allocate zero heap objects" {
+    let wire = micro_msg_wire(64)
+    let payload = micro_payload(64)
+    let tx = std.bytes.Bytes.with_capacity(2048)
+    let n = gnats.Nuid.deterministic(1)
+    let out: [u8; 22] = [0u8; 22]
+    // Warm up any first-use state outside the measured region.
+    let _ = gnats.parse_frame(wire.view_of(), 1048576)
+    tx.clear()
+    gnats.encode_pub(mut tx, "bench.subject", "", payload.view_of())
+    let _ = gnats.Nuid.step_into(mut n, mut out)
+    let _ = gnats.subject_matches("bench.*.events.>", "bench.alpha.events.one.two")
+
+    let before = std.perf.heap_allocs()
+    let i: u64 = 0
+    let acc: u64 = 0
+    while i < 1000 {
+        match gnats.parse_frame(wire.view_of(), 1048576) {
+            .Frame(f) => acc = acc.wrapping_add(f.total),
+            _ => acc = acc.wrapping_add(1),
+        }
+        tx.clear()
+        gnats.encode_pub(mut tx, "bench.subject", "", payload.view_of())
+        acc = acc.wrapping_add(tx.len())
+        let _ = gnats.Nuid.step_into(mut n, mut out)
+        if gnats.subject_matches("bench.*.events.>", "bench.alpha.events.one.two") {
+            acc = acc.wrapping_add(1)
+        }
+        i = i + 1
+    }
+    assert std.perf.heap_allocs() == before
+    assert acc > 0
+}

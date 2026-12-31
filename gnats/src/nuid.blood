@@ -40,6 +40,34 @@ pub fn Nuid.new() -> Nuid needs { std.sys.Random } fails { std.os.Errno } {
     n
 }
 
+/// Creates a deterministic NUID state (zero prefix, given sequence) for tests and benchmarks.
+pub fn Nuid.deterministic(seq: u64) -> Nuid {
+    let clamped = if seq >= NUID_MAX_SEQ { seq % NUID_MAX_SEQ } else { seq }
+    Nuid { prefix: [0u8; 12], seq: clamped }
+}
+
+/// Advances the counter and writes the next 22-byte NUID without invoking `Random`.
+/// Returns false (leaving `out` untouched) when the sequence is about to roll over.
+pub fn Nuid.step_into(mut n: Nuid, mut out: [u8; 22]) -> bool {
+    if n.seq >= NUID_MAX_SEQ - 1 {
+        return false
+    }
+    n.seq = n.seq + 1
+    let i: u64 = 0
+    while i < NUID_PRE_LEN {
+        out[i] = n.prefix[i]
+        i = i + 1
+    }
+    let s = n.seq
+    let j: u64 = NUID_LENGTH
+    while j > NUID_PRE_LEN {
+        j = j - 1
+        out[j] = nuid_alpha_byte(s % NUID_BASE)
+        s = s / NUID_BASE
+    }
+    true
+}
+
 /// Advances the sequence and writes the next 22-byte NUID into `out` without allocating.
 pub fn Nuid.next_into(mut n: Nuid, mut out: [u8; 22]) -> () needs { std.sys.Random } fails { std.os.Errno } {
     n.seq = n.seq + 1

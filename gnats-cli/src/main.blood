@@ -1,11 +1,599 @@
 namespace gnats_cli
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        std.sys.Stdio.eprintln("gnats: scaffold")
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_SERVER: str = "nats://127.0.0.1:4222"
+
+/// Options shared by every gnats command (accepted before or after the subcommand).
+@derive(cli.Command)
+pub struct Common {
+    @cli.Command(short: "s", help: "NATS server URL (default: $$NATS_URL or nats://127.0.0.1:4222)")
+    server: Option<str>,
+    @cli.Command(help: "Path to a NATS .creds file (JWT + NKey seed)")
+    creds: Option<str>,
+    @cli.Command(help: "NKey user seed (SU...)")
+    nkey: Option<str>,
+    @cli.Command(short: "u", help: "Username for user/pass auth")
+    user: Option<str>,
+    @cli.Command(short: "p", help: "Password for user/pass auth")
+    password: Option<str>,
+    @cli.Command(help: "Token for token auth")
+    token: Option<str>,
+    @cli.Command(help: "Client certificate file (mTLS is deferred; refused if set)")
+    tlscert: Option<str>,
+    @cli.Command(help: "Client private key file (mTLS is deferred; refused if set)")
+    tlskey: Option<str>,
+    @cli.Command(help: "TLS CA certificate bundle file")
+    tlsca: Option<str>,
+    @cli.Command(help: "Connection/operation timeout in milliseconds (default 5000)")
+    timeout: Option<u64>,
+    @cli.Command(help: "Client connection name (default gnats-cli)")
+    name: Option<str>,
+}
+
+priv fn pick_str(root: Option<str>, sub: Option<str>) -> Option<str> {
+    match sub {
+        .Some(s) => .Some(s.clone()),
+        .None => match root {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn pick_u64(root: Option<u64>, sub: Option<u64>) -> Option<u64> {
+    match sub {
+        .Some(v) => .Some(v),
+        .None => root,
+    }
+}
+
+priv fn merge_common(root: Common, sub: Common) -> Common {
+    Common {
+        server: pick_str(root.server, sub.server),
+        creds: pick_str(root.creds, sub.creds),
+        nkey: pick_str(root.nkey, sub.nkey),
+        user: pick_str(root.user, sub.user),
+        password: pick_str(root.password, sub.password),
+        token: pick_str(root.token, sub.token),
+        tlscert: pick_str(root.tlscert, sub.tlscert),
+        tlskey: pick_str(root.tlskey, sub.tlskey),
+        tlsca: pick_str(root.tlsca, sub.tlsca),
+        timeout: pick_u64(root.timeout, sub.timeout),
+        name: pick_str(root.name, sub.name),
+    }
+}
+
+@derive(cli.Command)
+pub struct PubArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Subject to publish to")
+    subject: str,
+    @cli.Command(positional: true, help: "Payload (use '-' to read stdin; default empty)")
+    payload: Option<str>,
+    @cli.Command(short: "c", help: "Number of messages to publish", default: "1")
+    count: u64,
+    @cli.Command(help: "Header key=value (repeatable)")
+    header: Vec<str>,
+    @cli.Command(short: "r", help: "Reply subject to include")
+    reply: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct SubArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Subject to subscribe to")
+    subject: str,
+    @cli.Command(short: "q", help: "Queue group name")
+    queue: Option<str>,
+    @cli.Command(short: "c", help: "Number of messages to receive (0 = until timeout)", default: "0")
+    count: u64,
+}
+
+@derive(cli.Command)
+pub struct ReqArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Subject to request")
+    subject: str,
+    @cli.Command(positional: true, help: "Request payload (use '-' to read stdin; default empty)")
+    payload: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct ReplyArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Subject to reply on")
+    subject: str,
+    @cli.Command(short: "q", help: "Queue group name")
+    queue: Option<str>,
+    @cli.Command(short: "c", help: "Number of requests to answer (0 = until timeout)", default: "1")
+    count: u64,
+    @cli.Command(help: "Fixed response text (default: echo the request payload)")
+    response: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct RttArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Request subject for the responder")
+    subject: str,
+    @cli.Command(positional: true, help: "Request payload (default empty)")
+    payload: Option<str>,
+    @cli.Command(short: "c", help: "Number of request/reply rounds", default: "10")
+    count: u64,
+}
+
+@derive(cli.Command)
+pub struct BenchArgs {
+    common: Common,
+    @cli.Command(positional: true, help: "Subject to publish to or request from")
+    subject: str,
+    @cli.Command(short: "c", help: "Number of operations", default: "1000")
+    count: u64,
+    @cli.Command(help: "Payload size in bytes", default: "64")
+    size: u64,
+    @cli.Command(help: "Benchmark mode: pub or req", default: "pub")
+    mode: str,
+}
+
+@derive(cli.Command)
+pub enum Commands {
+    @cli.Command(help: "Publish messages to a subject")
+    Pub(PubArgs),
+    @cli.Command(help: "Subscribe to a subject and print messages")
+    Sub(SubArgs),
+    @cli.Command(help: "Send a request and print the reply")
+    Req(ReqArgs),
+    @cli.Command(help: "Reply to requests on a subject")
+    Reply(ReplyArgs),
+    @cli.Command(help: "Measure request/reply latency")
+    Rtt(RttArgs),
+    @cli.Command(help: "Benchmark publish throughput or request latency")
+    Bench(BenchArgs),
+}
+
+@cli.Command(name: "gnats", about: "Blood NATS client CLI", version: "0.1.0")
+@derive(cli.Command)
+pub struct Cli {
+    common: Common,
+    command: Commands,
+}
+
+pub enum CliError {
+    Nats(gnats.Error),
+    Message(str),
+}
+
+priv fn err_text(e: CliError) -> str {
+    match e {
+        CliError.Nats(ge) => std.text.show(ge),
+        CliError.Message(m) => m.clone(),
+    }
+}
+
+priv fn emit(s: str) -> () needs { std.sys.Stdio } fails { CliError } {
+    match try { std.sys.Stdio.write_out(s)? } {
+        .Ok(_) => (),
+        .Err(e) => fail CliError.Message(std.text.show(e)),
+    }
+}
+
+priv fn emit_err(s: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn resolve_server(c: Common) -> str needs { std.sys.Env } {
+    if c.server is .Some(s) {
+        return s.clone()
+    }
+    match std.sys.Env.var_non_empty("NATS_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_SERVER.clone(),
+    }
+}
+
+priv fn build_options(c: Common) -> gnats.Options fails { CliError } {
+    if c.tlscert is .Some(_) || c.tlskey is .Some(_) {
+        fail CliError.Message("mTLS client certificates are deferred (upstream Blood TLS lacks client-cert support); --tlscert/--tlskey are refused")
+    }
+    if c.creds is .Some(_) && c.nkey is .Some(_) {
+        fail CliError.Message("--creds and --nkey are mutually exclusive")
+    }
+    if c.token is .Some(_) && c.user is .Some(_) {
+        fail CliError.Message("--token and --user are mutually exclusive")
+    }
+    let timeout = timeout_ms(c)
+    let conn_name = if c.name is .Some(n) { n.clone() } else { "gnats-cli".clone() }
+    let o = gnats.Options.default().with_name(conn_name)
+    if timeout > 0 {
+        o = o
+            .with_connect_timeout_ms(timeout)
+            .with_write_timeout_ms(timeout)
+            .with_flush_timeout_ms(timeout)
+    }
+    if c.creds is .Some(path) {
+        o = o.with_creds_file(path.clone())
+    }
+    if c.nkey is .Some(seed) {
+        o = o.with_nkey_seed(seed.clone())
+    }
+    if c.user is .Some(u) {
+        let pw = if c.password is .Some(p) { p.clone() } else { "" }
+        o = o.with_user_pass(u.clone(), pw)
+    }
+    if c.token is .Some(t) {
+        o = o.with_token(t.clone())
+    }
+    if c.tlsca is .Some(ca) {
+        o = o.with_tls_ca_file(ca.clone())
+    }
+    o
+}
+
+priv fn client(c: Common) -> gnats.Conn needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { CliError } {
+    let url = resolve_server(c)
+    let opts = build_options(c)?
+    match try { gnats.connect(url, opts)? } {
+        .Ok(conn) => conn,
+        .Err(e) => fail CliError.Nats(e),
+    }
+}
+
+priv fn payload_bytes(p: Option<str>) -> Vec<u8> needs { std.sys.Stdio } fails { CliError } {
+    match p {
+        .None => [],
+        .Some(s) => {
+            if s == "-" {
+                match try { std.sys.Stdio.read_all_bytes(16 * 1024 * 1024)? } {
+                    .Ok(bytes) => bytes.into_vec(),
+                    .Err(e) => fail CliError.Message("failed to read stdin: ${std.text.show(e)}"),
+                }
+            } else {
+                let b: [u8] = s
+                b.to_vec()
+            }
+        }
+    }
+}
+
+priv fn parse_headers(raw: Vec<str>) -> gnats.Headers fails { CliError } {
+    let h = gnats.Headers.new()
+    for item in raw {
+        let at = match try { item.find("=")? } {
+            .Ok(v) => v,
+            .Err(_) => fail CliError.Message("header must be key=value: $item"),
+        }
+        let k = item[0..at].trim()
+        let v = item[at + 1..item.len()].trim()
+        if k.len() == 0 {
+            fail CliError.Message("header key must not be empty")
+        }
+        h.add(k, v)
+    }
+    h
+}
+
+priv fn timeout_ms(c: Common) -> u64 {
+    match c.timeout {
+        .Some(t) => t,
+        .None => 5000,
+    }
+}
+
+priv fn do_pub(a: PubArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    if a.count == 0 {
+        fail CliError.Message("--count must be greater than zero")
+    }
+    let payload = payload_bytes(a.payload)?
+    let headers = parse_headers(a.header)?
+    let reply = if a.reply is .Some(r) { r.clone() } else { "" }
+    let conn = client(common)?
+    let r: Result<(), CliError> = try {
+        let i: u64 = 0
+        while i < a.count {
+            if headers.is_empty() && reply.len() == 0 {
+                match try { gnats.Conn.publish(mut conn, a.subject, payload.view_of())? } {
+                    .Ok(_) => (),
+                    .Err(e) => fail CliError.Nats(e),
+                }
+            } else {
+                let om = gnats.OutgoingMsg { subject: a.subject.clone(), reply: reply.clone(), headers: headers.clone(), payload: payload.clone() }
+                match try { gnats.Conn.publish_msg(mut conn, move om)? } {
+                    .Ok(_) => (),
+                    .Err(e) => fail CliError.Nats(e),
+                }
+            }
+            i = i + 1
+        }
+        match try { gnats.Conn.flush(mut conn)? } {
+            .Ok(_) => (),
+            .Err(e) => fail CliError.Nats(e),
+        }
+        emit("published ${a.count} message(s) to ${a.subject}\n")?
+        ()
+    }
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn do_sub(a: SubArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    let q = if a.queue is .Some(v) { v.clone() } else { "" }
+    let sub_res = try { gnats.Conn.subscribe_with(mut conn, a.subject, q, 0, 0)? }
+    let sub = match move sub_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            gnats.Conn.close(move conn)
+            fail CliError.Nats(e)
+        }
+    }
+    let tmo = timeout_ms(common)
+    let r: Result<(), CliError> = try {
+        let got: u64 = 0
+        while a.count == 0 || got < a.count {
+            let wait_res = if tmo == 0 {
+                try { gnats.Sub.next(mut sub, mut conn)? }
+            } else {
+                try { gnats.Sub.next_timeout(mut sub, mut conn, tmo * 1_000_000)? }
+            }
+            match move wait_res {
+                .Ok(msg) => {
+                    emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                    emit("\n")?
+                    got = got + 1
+                }
+                .Err(gnats.Error.Timeout(_)) => {
+                    if a.count == 0 {
+                        break
+                    }
+                    fail CliError.Message("timed out waiting for messages")
+                }
+                .Err(e) => fail CliError.Nats(e),
+            }
+        }
+        ()
+    }
+    gnats.Sub.close(move sub)
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn do_req(a: ReqArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let payload = payload_bytes(a.payload)?
+    let conn = client(common)?
+    let tmo = timeout_ms(common)
+    let req_res = try { gnats.Conn.request_with_timeout(mut conn, a.subject, payload.view_of(), tmo)? }
+    let r: Result<(), CliError> = try {
+        match move req_res {
+            .Ok(msg) => {
+                emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                emit("\n")?
+                ()
+            }
+            .Err(gnats.Error.NoResponders) => fail CliError.Message("no responders for subject ${a.subject}"),
+            .Err(e) => fail CliError.Nats(e),
+        }
+    }
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn do_reply(a: ReplyArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    let conn = client(common)?
+    let q = if a.queue is .Some(v) { v.clone() } else { "" }
+    let sub_res = try { gnats.Conn.subscribe_with(mut conn, a.subject, q, 0, 0)? }
+    let sub = match move sub_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            gnats.Conn.close(move conn)
+            fail CliError.Nats(e)
+        }
+    }
+    let tmo = timeout_ms(common)
+    let r: Result<(), CliError> = try {
+        let got: u64 = 0
+        while a.count == 0 || got < a.count {
+            let wait_res = if tmo == 0 {
+                try { gnats.Sub.next(mut sub, mut conn)? }
+            } else {
+                try { gnats.Sub.next_timeout(mut sub, mut conn, tmo * 1_000_000)? }
+            }
+            match move wait_res {
+                .Ok(msg) => {
+                    emit(std.text.from_utf8_lossy(msg.payload.view_of()))?
+                    emit("\n")?
+                    let response = if a.response is .Some(text) { text.clone() } else { std.text.from_utf8_lossy(msg.payload.view_of()) }
+                    let rb: [u8] = response
+                    let om = gnats.OutgoingMsg { subject: msg.reply.clone(), reply: "", headers: gnats.Headers.new(), payload: rb.to_vec() }
+                    match try { gnats.Conn.publish_msg(mut conn, move om)? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail CliError.Nats(e),
+                    }
+                    match try { gnats.Conn.flush(mut conn)? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail CliError.Nats(e),
+                    }
+                    got = got + 1
+                }
+                .Err(gnats.Error.Timeout(_)) => {
+                    if a.count == 0 {
+                        break
+                    }
+                    fail CliError.Message("timed out waiting for requests")
+                }
+                .Err(e) => fail CliError.Nats(e),
+            }
+        }
+        ()
+    }
+    gnats.Sub.close(move sub)
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn do_rtt(a: RttArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    if a.count == 0 {
+        fail CliError.Message("--count must be greater than zero")
+    }
+    let payload = payload_bytes(a.payload)?
+    let conn = client(common)?
+    let tmo = timeout_ms(common)
+    let samples: Vec<u64> = []
+    let r: Result<(), CliError> = try {
+        let i: u64 = 0
+        while i < a.count {
+            let start = std.sys.Clock.now()
+            let req_res = try { gnats.Conn.request_with_timeout(mut conn, a.subject, payload.view_of(), tmo)? }
+            match move req_res {
+                .Ok(_) => (),
+                .Err(gnats.Error.NoResponders) => fail CliError.Message("no responders for subject ${a.subject}"),
+                .Err(e) => fail CliError.Nats(e),
+            }
+            let end = std.sys.Clock.now()
+            samples.push(end - start)
+            i = i + 1
+        }
+        samples.sort()
+        let sum: u64 = 0
+        for v in samples {
+            sum = sum + v
+        }
+        let n = samples.len()
+        let p50 = samples[(n - 1) * 50 / 100] / 1000
+        let p95 = samples[(n - 1) * 95 / 100] / 1000
+        let p99 = samples[(n - 1) * 99 / 100] / 1000
+        let min_us = samples[0] / 1000
+        let avg_us = sum / n / 1000
+        emit("rtt count=${n} min_us=${min_us} avg_us=${avg_us} p50_us=${p50} p95_us=${p95} p99_us=${p99}\n")?
+        ()
+    }
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn make_payload(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < size {
+        out.push((i % 251).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+priv fn do_bench(a: BenchArgs, root: Common) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let common = merge_common(root, a.common)
+    if a.count == 0 {
+        fail CliError.Message("--count must be greater than zero")
+    }
+    let mode = a.mode.trim()
+    if mode != "pub" && mode != "req" {
+        fail CliError.Message("--mode must be pub or req")
+    }
+    let payload = make_payload(a.size)
+    let conn = client(common)?
+    let tmo = timeout_ms(common)
+    let r: Result<(), CliError> = try {
+        if mode == "pub" {
+            let start = std.sys.Clock.now()
+            let i: u64 = 0
+            while i < a.count {
+                match try { gnats.Conn.publish(mut conn, a.subject, payload.view_of())? } {
+                    .Ok(_) => (),
+                    .Err(e) => fail CliError.Nats(e),
+                }
+                i = i + 1
+            }
+            match try { gnats.Conn.flush(mut conn)? } {
+                .Ok(_) => (),
+                .Err(e) => fail CliError.Nats(e),
+            }
+            let elapsed_ns = std.sys.Clock.now() - start
+            let msgs_per_sec = if elapsed_ns > 0 { std.u64.saturating_mul(a.count, 1_000_000_000) / elapsed_ns } else { 0 }
+            let total_bytes = std.u64.saturating_mul(a.count, a.size)
+            let bytes_per_sec = if elapsed_ns > 0 { std.u64.saturating_mul(total_bytes, 1_000_000_000) / elapsed_ns } else { 0 }
+            emit("bench mode=pub count=${a.count} size=${a.size} elapsed_us=${elapsed_ns / 1000} msgs_per_sec=${msgs_per_sec} bytes_per_sec=${bytes_per_sec}\n")?
+        } else {
+            let start = std.sys.Clock.now()
+            let i: u64 = 0
+            while i < a.count {
+                let req_res = try { gnats.Conn.request_with_timeout(mut conn, a.subject, payload.view_of(), tmo)? }
+                match move req_res {
+                    .Ok(_) => (),
+                    .Err(gnats.Error.NoResponders) => fail CliError.Message("no responders for subject ${a.subject}"),
+                    .Err(e) => fail CliError.Nats(e),
+                }
+                i = i + 1
+            }
+            let elapsed_ns = std.sys.Clock.now() - start
+            let req_per_sec = if elapsed_ns > 0 { std.u64.saturating_mul(a.count, 1_000_000_000) / elapsed_ns } else { 0 }
+            emit("bench mode=req count=${a.count} size=${a.size} elapsed_us=${elapsed_ns / 1000} avg_us=${elapsed_ns / a.count / 1000} req_per_sec=${req_per_sec}\n")?
+        }
+        ()
+    }
+    gnats.Conn.close(move conn)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_command(parsed: Cli) needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+    let root = parsed.common.clone()
+    match parsed.command {
+        Commands.Pub(a) => do_pub(a, root)?,
+        Commands.Sub(a) => do_sub(a, root)?,
+        Commands.Req(a) => do_req(a, root)?,
+        Commands.Reply(a) => do_reply(a, root)?,
+        Commands.Rtt(a) => do_rtt(a, root)?,
+        Commands.Bench(a) => do_bench(a, root)?,
+    }
+}
+
+pub fn execute(parsed: Cli) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    match try { run_command(parsed)? } {
+        .Ok(_) => 0,
+        .Err(e) => {
+            emit_err("gnats: ${err_text(e)}")
+            1
+        }
+    }
+}
+
+pub fn run_with(args: Vec<str>) -> u8 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    try {
+        let parsed = cli.parse<Cli>(args)?
+        execute(parsed)
+    } catch {
+        u => cli.report(u),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    provide { crypto.Unaudited, tls.Unaudited } {
+        cli.run<Cli> { parsed => execute(parsed) }
     }
 }
 
 test "main exists" {
-    assert true
+    assert VERSION == "0.1.0"
 }

@@ -1,0 +1,303 @@
+namespace gnats_cli
+
+priv fn cli_pick_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn cli_start_server(extra: Vec<str>) -> (u16, std.sys.IoChild) needs { std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let port = cli_pick_port()?
+    let argv: Vec<str> = ["nats-server", "-a", "127.0.0.1", "-p", std.text.show(port.to_u64())]
+    for a in extra {
+        argv.push(a.clone())
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), 5_000_000_000)
+    while std.sys.Clock.now() < deadline {
+        let dial: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port),
+                .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+            )?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move dial {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return (port, child)
+            }
+            .None => std.sys.Clock.sleep(std.time.millis(20)),
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    fail std.sys.io_of(std.os.ECONNREFUSED, "nats-server")
+}
+
+priv fn cli_url(port: u16) -> str {
+    "nats://127.0.0.1:${port}"
+}
+
+priv fn cap_out() -> str needs { std.sys.Stdio.CaptureControl } {
+    match try { std.sys.Stdio.Capture.stdout_text()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn cap_err() -> str needs { std.sys.Stdio.CaptureControl } {
+    match try { std.sys.Stdio.Capture.stderr_text()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn cli_delayed_publish(url: str, subject: str, text: str) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    let res = try { gnats.connect(url, gnats.Options.default())? }
+    let conn = match move res {
+        .Ok(c) => c,
+        .Err(_) => return 1u64,
+    }
+    let bytes: [u8] = text
+    let pub_res = try { gnats.Conn.publish(mut conn, subject, bytes)? }
+    let ok = match move pub_res {
+        .Ok(_) => match try { gnats.Conn.flush(mut conn)? } {
+            .Ok(_) => 0u64,
+            .Err(_) => 2u64,
+        },
+        .Err(_) => 3u64,
+    }
+    gnats.Conn.close(move conn)
+    ok
+}
+
+priv fn cli_delayed_request(url: str, subject: str, payload: str, expect: str) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    let res = try { gnats.connect(url, gnats.Options.default())? }
+    let conn = match move res {
+        .Ok(c) => c,
+        .Err(_) => return 1u64,
+    }
+    let bytes: [u8] = payload
+    let req = try { gnats.Conn.request_with_timeout(mut conn, subject, bytes, 3000)? }
+    let status = match move req {
+        .Ok(m) => if std.text.from_utf8_lossy(m.payload.view_of()) == expect { 0u64 } else { 2u64 },
+        .Err(_) => 3u64,
+    }
+    gnats.Conn.close(move conn)
+    status
+}
+
+priv fn cli_echo_responder(url: str, subject: str, max_msgs: u64) -> u64 needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let conn_res = try { gnats.connect(url, gnats.Options.default())? }
+    let conn = match move conn_res {
+        .Ok(c) => c,
+        .Err(_) => return 1u64,
+    }
+    let sub_res = try { gnats.Conn.subscribe(mut conn, subject)? }
+    let sub = match move sub_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            gnats.Conn.close(move conn)
+            return 2u64
+        }
+    }
+    let err: u64 = 0
+    let loop_res: Result<(), gnats.Error> = try {
+        let i: u64 = 0
+        while i < max_msgs {
+            let msg_res = try { gnats.Sub.next_timeout(mut sub, mut conn, 3_000_000_000)? }
+            match move msg_res {
+                .Ok(m) => {
+                    let om = gnats.OutgoingMsg { subject: m.reply.clone(), reply: "", headers: gnats.Headers.new(), payload: m.payload.clone() }
+                    match try { gnats.Conn.publish_msg(mut conn, move om)? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail e,
+                    }
+                    match try { gnats.Conn.flush(mut conn)? } {
+                        .Ok(_) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+                .Err(e) => fail e,
+            }
+            i = i + 1
+        }
+        ()
+    }
+    gnats.Sub.close(move sub)
+    gnats.Conn.close(move conn)
+    match loop_res {
+        .Ok(_) => err,
+        .Err(_) => 4u64,
+    }
+}
+
+test "parse global flags before and after subcommand" {
+    let before = cli.parse<Cli>(["-s", "nats://example:4222", "--timeout", "1234", "pub", "--count", "3", "subj", "msg"])?
+    assert before.common.server is .Some(s) && s == "nats://example:4222"
+    assert before.common.timeout is .Some(t) && t == 1234
+    match before.command {
+        Commands.Pub(a) => {
+            assert a.subject == "subj"
+            assert a.count == 3
+        }
+        _ => assert false,
+    }
+    let after = cli.parse<Cli>(["pub", "subj", "msg", "-s", "nats://after:4222", "--user", "u", "--password", "p"])?
+    match after.command {
+        Commands.Pub(a) => {
+            assert a.common.server is .Some(s) && s == "nats://after:4222"
+            assert a.common.user is .Some(u) && u == "u"
+        }
+        _ => assert false,
+    }
+}
+
+test "CLI pub publishes with headers and global server flag" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server([])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+            let c = gnats.connect(url.clone(), gnats.Options.default())?
+            let sub_res = try { gnats.Conn.subscribe(mut c, "cli.pub")? }
+            let sub = match move sub_res {
+                .Ok(s) => s,
+                .Err(e) => {
+                    gnats.Conn.close(move c)
+                    fail e
+                }
+            }
+            defer gnats.Sub.close(move sub)
+            defer gnats.Conn.close(move c)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc = run_with(["-s", url.clone(), "pub", "cli.pub", "hello", "--header", "X-Cli=1"])
+            assert rc == 0
+            assert cap_out().contains("published 1 message(s) to cli.pub")
+            let m = gnats.Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert std.text.from_utf8_lossy(m.payload.view_of()) == "hello"
+            assert m.headers.get("x-cli") is .Some("1")
+        }
+    }
+}
+
+test "CLI sub, req, and reply work against live nats-server" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server([])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+
+            // sub in the caller, delayed publisher in a worker.
+            std.sys.Stdio.Capture.clear_stdout()
+            let pub_status: u64 = scope {
+                let t = fork { cli_delayed_publish(url.clone(), "cli.sub", "from-cli") }
+                let sub_rc = run_with(["-s", url.clone(), "sub", "cli.sub", "--count", "1", "--timeout", "2000"])
+                assert sub_rc == 0
+                std.tasks.Task.join(move t).ok() ?? 9u64
+            }
+            assert pub_status == 0
+            assert cap_out().contains("from-cli")
+
+            // req in the caller, direct responder in a worker.
+            std.sys.Stdio.Capture.clear_stdout()
+            let echo_status: u64 = scope {
+                let t = fork { cli_echo_responder(url.clone(), "cli.req", 1) }
+                std.sys.Clock.sleep(std.time.millis(150))
+                let req_rc = run_with(["-s", url.clone(), "req", "cli.req", "ping"])
+                assert req_rc == 0
+                std.tasks.Task.join(move t).ok() ?? 9u64
+            }
+            assert echo_status == 0
+            assert cap_out().contains("ping")
+
+            // reply in the caller, delayed requester in a worker.
+            std.sys.Stdio.Capture.clear_stdout()
+            let req_status: u64 = scope {
+                let t = fork { cli_delayed_request(url.clone(), "cli.reply", "ask", "pong") }
+                let reply_rc = run_with(["-s", url.clone(), "reply", "cli.reply", "--count", "1", "--response", "pong"])
+                assert reply_rc == 0
+                std.tasks.Task.join(move t).ok() ?? 9u64
+            }
+            assert req_status == 0
+            assert cap_out().contains("ask")
+        }
+    }
+}
+
+test "CLI rtt and bench work against a live responder" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server([])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+            let joined: u64 = scope {
+                let t = fork { cli_echo_responder(url.clone(), "cli.echo", 6) }
+                std.sys.Clock.sleep(std.time.millis(150))
+                std.sys.Stdio.Capture.clear_stdout()
+                let rtt_rc = run_with(["-s", url.clone(), "rtt", "cli.echo", "--count", "3"])
+                assert rtt_rc == 0
+                assert cap_out().contains("rtt count=3")
+                assert cap_out().contains("p50_us=")
+                std.sys.Stdio.Capture.clear_stdout()
+                let bench_req_rc = run_with(["-s", url.clone(), "bench", "cli.echo", "--mode", "req", "--count", "3", "--size", "8"])
+                assert bench_req_rc == 0
+                assert cap_out().contains("bench mode=req count=3")
+                assert cap_out().contains("req_per_sec=")
+                std.sys.Stdio.Capture.clear_stdout()
+                let bench_pub_rc = run_with(["bench", "-s", url.clone(), "cli.pub.bench", "--mode", "pub", "--count", "10", "--size", "64"])
+                assert bench_pub_rc == 0
+                assert cap_out().contains("bench mode=pub count=10")
+                assert cap_out().contains("msgs_per_sec=")
+                std.tasks.Task.join(move t).ok() ?? 9u64
+            }
+            assert joined == 0
+        }
+    }
+}
+
+test "CLI user/pass flags authenticate against nats-server" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        provide { std.sys.Stdio.Capture } {
+            let (port, child) = cli_start_server(["--user", "alice", "--pass", "s3cret"])?
+            defer std.sys.IoChild.abort(move child)
+            let url = cli_url(port)
+            let c = gnats.connect(url.clone(), gnats.Options.default().with_user_pass("alice", "s3cret"))?
+            let sub_res = try { gnats.Conn.subscribe(mut c, "cli.auth")? }
+            let sub = match move sub_res {
+                .Ok(s) => s,
+                .Err(e) => {
+                    gnats.Conn.close(move c)
+                    fail e
+                }
+            }
+            defer gnats.Sub.close(move sub)
+            defer gnats.Conn.close(move c)
+            std.sys.Stdio.Capture.clear_stdout()
+            let rc = run_with(["-s", url.clone(), "--user", "alice", "--password", "s3cret", "pub", "cli.auth", "authed"])
+            assert rc == 0
+            assert cap_out().contains("published 1 message(s)")
+            let m = gnats.Sub.next_timeout(mut sub, mut c, 2_000_000_000)?
+            assert std.text.from_utf8_lossy(m.payload.view_of()) == "authed"
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let bad = run_with(["-s", url.clone(), "--user", "alice", "--password", "wrong", "pub", "cli.auth", "nope"])
+            assert bad == 1
+            let err = cap_err()
+            assert err.contains("Authorization")
+        }
+    }
+}
+
+test "CLI refuses deferred mTLS client cert flags" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_with(["-s", "nats://127.0.0.1:1", "pub", "--tlscert", "/nonexistent", "subj", "x"])
+            assert rc == 1
+            assert cap_err().contains("mTLS client certificates are deferred")
+        }
+    }
+}
