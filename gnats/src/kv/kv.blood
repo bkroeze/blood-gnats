@@ -507,12 +507,21 @@ priv fn kv_pull_entries(
     let _ = js_consumer_create(mut c, b.stream, cfg, timeout_ms)?
     let out: Vec<KvEntry> = []
     let r: Result<(), Error> = try {
-        let got_any = true
-        while got_any {
+        let empty_retries: u64 = 0
+        while true {
             let msgs = js_pull_fetch(mut c, b.stream, name, 256, 300, timeout_ms)?
             if msgs.len() == 0 {
-                break
+                let ci = js_consumer_info(mut c, b.stream, name, timeout_ms)?
+                if ci.num_pending == 0 {
+                    break
+                }
+                empty_retries = empty_retries + 1u64
+                if empty_retries >= 8u64 {
+                    fail Error.Timeout("KV listing did not drain pending messages")
+                }
+                continue
             }
+            empty_retries = 0
             for m in msgs {
                 if m.status_code != 0 {
                     continue
@@ -585,6 +594,8 @@ pub fn KvBucket.watch(
         ack_policy: "none",
         filter_subject: "${b.prefix}${pattern}",
         deliver_subject: deliver,
+        flow_control: true,
+        idle_heartbeat: 5_000_000_000,
         ..JsConsumerConfig.default_of()
     }
     let push = js_push_subscribe(mut c, b.stream, cfg, timeout_ms)?

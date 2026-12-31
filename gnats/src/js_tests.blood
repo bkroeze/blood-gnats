@@ -445,6 +445,116 @@ test "JS ACK metadata parses legacy and ADR-37 replies without silent defaults" 
     assert jw.stream == "" && jw.consumer == ""
 }
 
+test "filtered ordered consumer, deleted sequence, 409, and non-resetting push timeout" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("gnats-js-reliability")?
+        defer tmp.close_quiet()
+        let store = std.text.concat(tmp.path(), "/store")
+        std.sys.Fs.create_dir(store)?
+        let (port, child) = js_start_server(store)?
+        defer std.sys.IoChild.abort(move child)
+        let c = connect(js_url(port), Options.default())?
+        defer Conn.close(move c)
+
+        // Filtered ordered consumer with start_seq 0 and stream sequence gaps.
+        let fcfg = JsStreamConfig.new("JSFILT", ["f.>"].to_vec()).memory()
+        let _ = js_stream_create(mut c, fcfg, 3000)?
+        let i: u64 = 0
+        while i < 4 {
+            let _ = js_publish(mut c, "f.a", b"a", Headers.new(), 3000)?
+            let _ = js_publish(mut c, "f.skip", b"s", Headers.new(), 3000)?
+            i = i + 1
+        }
+        let foc = js_ordered_consumer(mut c, "JSFILT", "f.a", 0, 2000)?
+        let s1 = foc.next(mut c, 2000)?
+        let s2 = foc.next(mut c, 2000)?
+        let s3 = foc.next(mut c, 2000)?
+        let s4 = foc.next(mut c, 2000)?
+        assert s1.stream_seq == 1 && s2.stream_seq == 3 && s3.stream_seq == 5 && s4.stream_seq == 7
+        assert s1.consumer_seq == 1 && s2.consumer_seq == 2 && s3.consumer_seq == 3 && s4.consumer_seq == 4
+        foc.close(mut c)
+
+        // Deleted last-but-one sequence must not stall the ordered consumer.
+        let dcfg = JsStreamConfig.new("JSDEL", ["d.>"].to_vec()).memory()
+        let _ = js_stream_create(mut c, dcfg, 3000)?
+        let _ = js_publish(mut c, "d.x", b"one", Headers.new(), 3000)?
+        let _ = js_publish(mut c, "d.x", b"two", Headers.new(), 3000)?
+        let _ = js_publish(mut c, "d.x", b"three", Headers.new(), 3000)?
+        js_stream_delete_msg(mut c, "JSDEL", 2, 3000)?
+        let doc = js_ordered_consumer(mut c, "JSDEL", "d.>", 0, 2000)?
+        let d1 = doc.next(mut c, 2000)?
+        let d2 = doc.next(mut c, 2000)?
+        assert d1.stream_seq == 1
+        assert d2.stream_seq == 3
+        doc.close(mut c)
+
+        // Deleting a consumer with a pending pull surfaces JetStream status 409.
+        let pull_cfg = JsConsumerConfig.durable("gone2").filter("d.missing")
+        let _ = js_consumer_create(mut c, "JSDEL", pull_cfg, 3000)?
+        let (joined, gone): (u64, Result<Vec<JsMessage>, Error>) = scope {
+            let deleter = fork {
+                let c2_res: Result<Conn, Error> = try { connect(js_url(port), Options.default())? }
+                match move c2_res {
+                    .Ok(c2) => {
+                        let waiting = false
+                        let attempts: u64 = 0
+                        while attempts < 5000u64 && !waiting {
+                            let info_res: Result<JsConsumerInfo, Error> = try { js_consumer_info(mut c2, "JSDEL", "gone2", 3000)? }
+                            match move info_res {
+                                .Ok(ci) => {
+                                    if ci.num_waiting > 0 {
+                                        waiting = true
+                                    }
+                                }
+                                .Err(_) => attempts = 5000u64,
+                            }
+                            attempts = attempts + 1u64
+                        }
+                        if !waiting {
+                            Conn.close(move c2)
+                            1u64
+                        } else {
+                            let del: Result<(), Error> = try { js_consumer_delete(mut c2, "JSDEL", "gone2", 3000)? }
+                            Conn.close(move c2)
+                            match del {
+                                .Ok(_) => 0u64,
+                                .Err(_) => 1u64,
+                            }
+                        }
+                    }
+                    .Err(_) => 1u64,
+                }
+            }
+            let gr: Result<Vec<JsMessage>, Error> = try { js_pull_fetch(mut c, "JSDEL", "gone2", 1, 2000, 3000)? }
+            let j = std.tasks.Task.join(move deleter).ok() ?? 1u64
+            (j, gr)
+        }
+        assert joined == 0
+        match gone {
+            .Err(Error.Js(msg)) => assert msg.contains("409"),
+            .Err(Error.JsApi { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // Heartbeats must not reset the push consumer timeout.
+        let hb_cfg = JsConsumerConfig.durable("hb1")
+            .filter("f.none")
+            .deliver_to("push.hb.deliver")
+            .with_flow_control(true)
+            .idle_heartbeat_ns(100_000_000)
+        let hb = js_push_subscribe(mut c, "JSFILT", hb_cfg, 3000)?
+        let t0 = std.sys.Clock.now()
+        let hb_res: Result<JsMessage, Error> = try { hb.next(mut c, 350)? }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        match hb_res {
+            .Err(Error.Timeout(_)) => (),
+            _ => assert false,
+        }
+        assert elapsed_ms >= 250 && elapsed_ms < 2000
+        hb.close(mut c)
+    }
+}
+
 test "subscription teardown returns Conn subscription count to baseline" {
     provide { std.sys.Host, crypto.Unaudited, tls.Unaudited } {
         let tmp = std.test.TempDir.with_prefix("gnats-subtear")?
