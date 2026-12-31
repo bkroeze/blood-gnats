@@ -32,6 +32,7 @@ blood-gnats/
 │   └── report.py         # Markdown report generator
 ├── LICENSE               # MIT
 ├── PLAN.md               # Design and implementation-wave plan
+├── justfile              # Development, build, test, lint, and benchmark recipes
 └── blood-lint.json       # Lint configuration (`gnats.Nuid` affine allowlist)
 ```
 
@@ -41,23 +42,61 @@ blood-gnats/
 - `nats-server` on `PATH` for live integration tests and benchmarks. Tests use `-p -1 --ports_file_dir` and clean up their child processes.
 - Go `1.27.5` and `nats.go v1.56.0` for the comparison benchmarks (in `bench/go`).
 - Python 3 for `bench/report.py`.
+- [`just`](https://just.systems/) for the development recipes defined in `justfile`.
 - Linux x86-64 is the currently verified environment; the transport uses `std.sys.Poll` and is written portably, but other platforms are not part of the current test matrix.
 
 ## Build and Test
 
+The repository's primary development interface is `justfile`. Run `just` with no arguments to list all recipes.
+
+| Recipe | Action |
+| --- | --- |
+| `just check` | Typecheck the whole workspace (`blood check`). |
+| `just lint [--fix]` | Lint the workspace (`blood lint`; pass `--fix` to apply safe fixes). |
+| `just lint-dead` | Report dead code (`blood lint --dead`). |
+| `just test [args]` | Run workspace tests (`blood test`); forward package/test filters, e.g. `just test gnats` or `just test -k nuid`. |
+| `just ci` | Run `check`, `lint`, and `test` in sequence. |
+| `just build` | Build the release CLI at `bin/gnats` (`--opt 3 --lto thin`, `BLOOD_CPU=native` by default). Override CPU with `BLOOD_CPU=x86-64-v3 just build`. |
+| `just run [args]` | Build/run the CLI from source through `blood run gnats-cli -- ...`, e.g. `just run pub foo hi`. |
+| `just install` | Build and install `bin/gnats` to `~/.local/bin/gnats` (override with `PREFIX=/path just install`). |
+| `just serve [port]` | Start a local JetStream-enabled `nats-server` on `127.0.0.1:<port>` (default `4222`), storing data under `.blood/dev-js`. |
+| `just bench [args]` | Run Blood microbenchmarks (`blood bench bench --samples 5 --min-ms 40`); pass extra flags as needed. |
+| `just bench-compare [output.md]` | Run the interleaved Blood vs Go `nats.go` E2E + microbenchmark comparison via `./bench/run_compare.sh`. |
+| `just bench-go` | Run only the Go `nats.go` microbenchmarks in `bench/go`. |
+| `just clean` | Remove the `bin/` build directory. |
+
+Example workflows:
+
 ```sh
-# Typecheck the whole workspace
-blood check
+# Full local validation
+just ci
 
-# Lint the workspace (expected: ok: 0 lint findings)
-blood lint
+# Run only the library package tests, or filter by test name
+just test gnats
+just test -k nuid
 
-# Run all workspace tests, including live nats-server integration tests
-BLOOD_NO_VERDICT_CACHE=1 blood test
+# Use the local dev server from another terminal
+just serve 4222
 
-# Build an optimized CLI binary
-blood build gnats-cli/src/main.blood -o gnats --opt 3 --lto thin
+# Build, run, and install the CLI
+just build
+just run pub demo.hello hi
+PREFIX="$HOME/.local/bin" just install
+
+# Current comparison report
+just bench-compare /tmp/gnats-vs-natsgo.md
 ```
+
+Equivalent direct commands (used when `just` is unavailable):
+
+```sh
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build gnats_cli.main -o bin/gnats --opt 3 --lto thin
+```
+
+`BLOOD_NO_VERDICT_CACHE=1` forces a fresh test run when desired; it can be combined with recipes, e.g. `BLOOD_NO_VERDICT_CACHE=1 just test`.
 
 The workspace test suite covers unit tests, `@budget(max_heap_allocs: 0)` hot-path checks, deterministic transport/state tests, and live `nats-server` tests for core NATS, auth, TLS/WebSocket, JetStream, KV, Object Store, Micro, and the CLI.
 
@@ -144,7 +183,7 @@ Useful entry points:
 
 ### CLI — implemented
 
-Build: `blood build gnats-cli/src/main.blood -o gnats --opt 3 --lto thin`.
+Build with `just build` (outputs `bin/gnats`); `just install` installs it into `${PREFIX:-$HOME/.local/bin}`. Direct command: `blood build gnats_cli.main -o bin/gnats --opt 3 --lto thin`.
 
 ```sh
 ./gnats -s nats://127.0.0.1:4222 pub demo.hello "hello"
@@ -167,6 +206,7 @@ Subcommands: `pub`, `sub`, `req`, `reply`, `rtt`, `bench`, `stream`, `consumer`,
 - E2E: publish (0B/64B/1KB/64KB), pub/sub fan-out (1 and 4), request/reply latency/throughput, headers overhead, JetStream sync publish, async publish, and pull fetch.
 - Microbenchmarks: `blood bench` vs `go test -bench` for wire parsing/encoding, headers, NUID, and subject matching.
 - Reports include toolchain/hardware metadata, median ± MAD (minimum 6 rounds), and Markdown tables.
+- Run with `just bench-compare [output.md]` (or `./bench/run_compare.sh [output.md]`); `just bench` and `just bench-go` run the microbenchmark halves independently.
 
 ## Current Timing Comparisons
 
@@ -250,6 +290,7 @@ Mutual TLS (client certificate authentication) is **not implemented** in the cur
 - **JetStream configuration coverage is typed and partial:** common stream/consumer fields plus `compression`/`metadata` preservation are modeled, but server-side extras outside those types (for example consumer `backoff`, limits, or custom stream fields not represented in `JsStreamConfig`) may not round-trip through read-modify-write updates. API responses with unmodeled fields are decoded by ignoring unknown fields; updates only send modeled fields.
 - **Server discovery:** `INFO.connect_urls` discovery and explicit `Options.with_servers` are supported; DNS SRV discovery and NATS cluster administration APIs are not.
 - **Micro server execution is caller-driven:** `micro_serve` registers control subscriptions and returns a linear `MicroServer`; the caller must run `MicroServer.serve_one` in its own loop/task. The CLI `micro` command only performs discovery (`ping`, `info`, `stats`), not service hosting.
+- **`just serve` is a foreground development server:** it writes JetStream state to `.blood/dev-js`, which is ignored by git; stop it with `Ctrl-C` and use `just test`/`just bench-compare` for isolated ephemeral servers.
 - **Object Store / KV** cover the common client workflows, not every `nats.go` KV/Object convenience helper (for example object links are not modeled as a first-class `options.link` field, and bucket configuration exposes the modeled subset).
 - **Platform scope:** verified on Linux x86-64 with the current Blood/Poll backend. Other operating systems and architectures have no dedicated CI coverage in this repository.
 - **Performance numbers are hardware- and compiler-specific:** E2E and microbenchmark results above are loopback measurements on one machine; Blood's checked integer arithmetic and Clang optimizer behavior can shift results across toolchains.
