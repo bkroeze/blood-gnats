@@ -1,0 +1,708 @@
+/// NATS Micro service registration, discovery responders, stats, and control helpers.
+namespace gnats
+
+pub const MICRO_API_PREFIX: str = "$$SRV"
+pub const MICRO_DEFAULT_QUEUE: str = "q"
+pub const MICRO_ERROR_HEADER: str = "Nats-Service-Error"
+pub const MICRO_ERROR_CODE_HEADER: str = "Nats-Service-Error-Code"
+pub const MICRO_INFO_RESPONSE_TYPE: str = "io.nats.micro.v1.info_response"
+pub const MICRO_PING_RESPONSE_TYPE: str = "io.nats.micro.v1.ping_response"
+pub const MICRO_STATS_RESPONSE_TYPE: str = "io.nats.micro.v1.stats_response"
+
+pub struct MicroEndpoint {
+    pub name: str,
+    pub subject: str,
+    pub queue_group: str,
+    pub metadata: Vec<(str, str)>,
+    pub num_requests: u64,
+    pub num_errors: u64,
+    pub last_error: str,
+    pub processing_time_ns: u64,
+    pub average_processing_time_ns: u64,
+}
+
+pub struct MicroGroup {
+    pub prefix: str,
+    pub queue_group: str,
+}
+
+pub struct MicroService {
+    pub name: str,
+    pub id: str,
+    pub version: str,
+    pub description: str,
+    pub metadata: Vec<(str, str)>,
+    pub endpoints: Vec<MicroEndpoint>,
+    pub started: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MicroPingResponse {
+    pub name: str = "",
+    pub id: str = "",
+    pub version: str = "",
+    pub type: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MicroEndpointInfo {
+    pub name: str = "",
+    pub subject: str = "",
+    pub queue_group: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MicroInfoResponse {
+    pub name: str = "",
+    pub id: str = "",
+    pub version: str = "",
+    pub description: str = "",
+    pub endpoints: Vec<MicroEndpointInfo> = [],
+    pub type: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MicroEndpointStats {
+    pub name: str = "",
+    pub subject: str = "",
+    pub queue_group: str = "",
+    pub num_requests: u64 = 0,
+    pub num_errors: u64 = 0,
+    pub last_error: str = "",
+    pub processing_time: u64 = 0,
+    pub average_processing_time: u64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MicroStatsResponse {
+    pub name: str = "",
+    pub id: str = "",
+    pub version: str = "",
+    pub type: str = "",
+    pub started: str = "",
+    pub endpoints: Vec<MicroEndpointStats> = [],
+}
+
+pub linear struct MicroServer {
+    priv svc: MicroService,
+    priv p_root: Sub,
+    priv p_name: Sub,
+    priv p_id: Sub,
+    priv i_root: Sub,
+    priv i_name: Sub,
+    priv i_id: Sub,
+    priv s_root: Sub,
+    priv s_name: Sub,
+    priv s_id: Sub,
+}
+
+priv fn micro_is_name_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+}
+
+pub fn micro_valid_service_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if !micro_is_name_byte(b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn micro_valid_subject_part(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return true
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32 || c == 9 {
+            return false
+        }
+        if c == 62 && i + 1 != b.len() {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn MicroService.new(name: str, version: str, description: str) -> MicroService needs { crypto.Crypto, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !micro_valid_service_name(name) {
+        fail Error.Config("invalid micro service name: ${name}")
+    }
+    if version.len() == 0 {
+        fail Error.Config("micro service version is required")
+    }
+    let rbytes: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(12)? }
+    let raw: Vec<u8> = match move rbytes {
+        .Ok(v) => v,
+        .Err(_) => [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].to_vec(),
+    }
+    let id = std.enc.hex_str(raw.view_of())
+    MicroService {
+        name: name.clone(),
+        id,
+        version: version.clone(),
+        description: description.clone(),
+        metadata: [],
+        endpoints: [],
+        started: std.time.format_rfc3339(std.sys.Clock.wall()),
+    }
+}
+
+pub fn MicroService.default_of() -> MicroService {
+    MicroService { name: "", id: "", version: "", description: "", metadata: [], endpoints: [], started: "" }
+}
+
+pub fn MicroService.add_metadata(mut s: MicroService, key: str, value: str) {
+    s.metadata.push((key.clone(), value.clone()))
+}
+
+pub fn MicroService.add_endpoint(mut s: MicroService, name: str, subject: str, queue_group: str) -> () fails { Error } {
+    if !micro_valid_service_name(name) {
+        fail Error.Config("invalid micro endpoint name: ${name}")
+    }
+    if !micro_valid_subject_part(subject) || subject.len() == 0 {
+        fail Error.Config("invalid micro endpoint subject: ${subject}")
+    }
+    let qg = if queue_group.len() > 0 { queue_group } else { MICRO_DEFAULT_QUEUE.clone() }
+    if !micro_valid_subject_part(qg) {
+        fail Error.Config("invalid micro endpoint queue group: ${qg}")
+    }
+    s.endpoints.push(MicroEndpoint {
+        name: name.clone(),
+        subject: subject.clone(),
+        queue_group: qg.clone(),
+        metadata: [],
+        num_requests: 0,
+        num_errors: 0,
+        last_error: "",
+        processing_time_ns: 0,
+        average_processing_time_ns: 0,
+    })
+}
+
+pub fn MicroService.add_group(mut s: MicroService, name: str, queue_group: str) -> MicroGroup fails { Error } {
+    if !micro_valid_service_name(name) {
+        fail Error.Config("invalid micro group name: ${name}")
+    }
+    let qg = if queue_group.len() > 0 { queue_group } else { MICRO_DEFAULT_QUEUE.clone() }
+    if !micro_valid_subject_part(qg) {
+        fail Error.Config("invalid micro group queue group: ${qg}")
+    }
+    MicroGroup { prefix: name.clone(), queue_group: qg }
+}
+
+pub fn MicroService.add_group_endpoint(
+    mut s: MicroService,
+    g: MicroGroup,
+    name: str,
+    subject: str,
+) -> () fails { Error } {
+    s.add_endpoint(name, "${g.prefix}.${subject}", g.queue_group.clone())?
+}
+
+pub fn MicroService.endpoint_index(s: MicroService, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.endpoints.len() {
+        if s.endpoints[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn MicroService.record_request(
+    mut s: MicroService,
+    endpoint_name: str,
+    elapsed_ns: u64,
+    error_text: str,
+) -> () fails { Error } {
+    match s.endpoint_index(endpoint_name) {
+        .Some(idx) => {
+            s.endpoints[idx].num_requests = s.endpoints[idx].num_requests + 1
+            s.endpoints[idx].processing_time_ns = s.endpoints[idx].processing_time_ns + elapsed_ns
+            if error_text.len() > 0 {
+                s.endpoints[idx].num_errors = s.endpoints[idx].num_errors + 1
+                s.endpoints[idx].last_error = error_text.clone()
+            }
+            s.endpoints[idx].average_processing_time_ns = s.endpoints[idx].processing_time_ns / s.endpoints[idx].num_requests
+        }
+        .None => fail Error.Config("unknown micro endpoint: ${endpoint_name}"),
+    }
+}
+
+pub fn MicroService.reset_stats(mut s: MicroService) needs { std.sys.Clock } {
+    let i: u64 = 0
+    while i < s.endpoints.len() {
+        s.endpoints[i].num_requests = 0
+        s.endpoints[i].num_errors = 0
+        s.endpoints[i].last_error = ""
+        s.endpoints[i].processing_time_ns = 0
+        s.endpoints[i].average_processing_time_ns = 0
+        i = i + 1
+    }
+    s.started = std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn micro_json_metadata(values: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("{")
+    let i: u64 = 0
+    while i < values.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str(std.json.encode(values[i].0.clone()))
+        out.push_str(":")
+        out.push_str(std.json.encode(values[i].1.clone()))
+        i = i + 1
+    }
+    out.push_str("}")
+    match try { out.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "{}".clone(),
+    }
+}
+
+priv fn micro_json_identity(s: MicroService) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"name\":")
+    out.push_str(std.json.encode(s.name.clone()))
+    out.push_str(",\"id\":")
+    out.push_str(std.json.encode(s.id.clone()))
+    out.push_str(",\"version\":")
+    out.push_str(std.json.encode(s.version.clone()))
+    out.push_str(",\"metadata\":")
+    out.push_str(micro_json_metadata(s.metadata.clone()))
+    out
+}
+
+pub fn MicroService.ping_json(s: MicroService) -> str {
+    let out = micro_json_identity(s)
+    out.push_str(",\"type\":")
+    out.push_str(std.json.encode(MICRO_PING_RESPONSE_TYPE))
+    out.push_str("}")
+    match try { out.into_str()? } {
+        .Ok(v) => v,
+        .Err(_) => "{}".clone(),
+    }
+}
+
+pub fn MicroService.info_json(s: MicroService) -> str {
+    let out = micro_json_identity(s)
+    out.push_str(",\"description\":")
+    out.push_str(std.json.encode(s.description.clone()))
+    out.push_str(",\"endpoints\":[")
+    let i: u64 = 0
+    while i < s.endpoints.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let e = s.endpoints[i]
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode(e.name.clone()))
+        out.push_str(",\"subject\":")
+        out.push_str(std.json.encode(e.subject.clone()))
+        out.push_str(",\"queue_group\":")
+        out.push_str(std.json.encode(e.queue_group.clone()))
+        out.push_str(",\"metadata\":")
+        out.push_str(micro_json_metadata(e.metadata.clone()))
+        out.push_str("}")
+        i = i + 1
+    }
+    out.push_str("],\"type\":")
+    out.push_str(std.json.encode(MICRO_INFO_RESPONSE_TYPE))
+    out.push_str("}")
+    match try { out.into_str()? } {
+        .Ok(v) => v,
+        .Err(_) => "{}".clone(),
+    }
+}
+
+pub fn MicroService.stats_json(s: MicroService) -> str {
+    let out = micro_json_identity(s)
+    out.push_str(",\"type\":")
+    out.push_str(std.json.encode(MICRO_STATS_RESPONSE_TYPE))
+    out.push_str(",\"started\":")
+    out.push_str(std.json.encode(s.started.clone()))
+    out.push_str(",\"endpoints\":[")
+    let i: u64 = 0
+    while i < s.endpoints.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let e = s.endpoints[i]
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode(e.name.clone()))
+        out.push_str(",\"subject\":")
+        out.push_str(std.json.encode(e.subject.clone()))
+        out.push_str(",\"queue_group\":")
+        out.push_str(std.json.encode(e.queue_group.clone()))
+        out.push_str(",\"num_requests\":${e.num_requests}")
+        out.push_str(",\"num_errors\":${e.num_errors}")
+        out.push_str(",\"last_error\":")
+        out.push_str(std.json.encode(e.last_error.clone()))
+        out.push_str(",\"processing_time\":${e.processing_time_ns}")
+        out.push_str(",\"average_processing_time\":${e.average_processing_time_ns}}")
+        i = i + 1
+    }
+    out.push_str("]}")
+    match try { out.into_str()? } {
+        .Ok(v) => v,
+        .Err(_) => "{}".clone(),
+    }
+}
+
+pub fn micro_target_subject(verb: str, service: str, id: str) -> str {
+    if service.len() == 0 {
+        "${MICRO_API_PREFIX}.${verb}"
+    } else if id.len() == 0 {
+        "${MICRO_API_PREFIX}.${verb}.${service}"
+    } else {
+        "${MICRO_API_PREFIX}.${verb}.${service}.${id}"
+    }
+}
+
+pub fn micro_serve(
+    mut c: Conn,
+    svc: MicroService,
+    timeout_ms: u64,
+) -> MicroServer needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let p_root = Conn.subscribe_with(mut c, micro_target_subject("PING", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)?
+
+    let r_p_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name.clone(), ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let p_name = match move r_p_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); fail e } }
+
+    let r_p_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("PING", svc.name.clone(), svc.id.clone()), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let p_id = match move r_p_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); fail e } }
+
+    let r_i_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let i_root = match move r_i_root { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); fail e } }
+
+    let r_i_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name.clone(), ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let i_name = match move r_i_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); fail e } }
+
+    let r_i_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("INFO", svc.name.clone(), svc.id.clone()), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let i_id = match move r_i_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); fail e } }
+
+    let r_s_root: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", "", ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let s_root = match move r_s_root { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); fail e } }
+
+    let r_s_name: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name.clone(), ""), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let s_name = match move r_s_name { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); Sub.close(move s_root); fail e } }
+
+    let r_s_id: Result<Sub, Error> = try { Conn.subscribe_with(mut c, micro_target_subject("STATS", svc.name.clone(), svc.id.clone()), MICRO_DEFAULT_QUEUE, 0, 64)? }
+    let s_id = match move r_s_id { .Ok(v) => v, .Err(e) => { Sub.close(move p_root); Sub.close(move p_name); Sub.close(move p_id); Sub.close(move i_root); Sub.close(move i_name); Sub.close(move i_id); Sub.close(move s_root); Sub.close(move s_name); fail e } }
+
+    let _ = timeout_ms
+    MicroServer { svc: svc.clone(), p_root, p_name, p_id, i_root, i_name, i_id, s_root, s_name, s_id }
+}
+
+pub fn MicroServer.service(srv: MicroServer) -> MicroService {
+    srv.svc.clone()
+}
+
+pub fn micro_reply_payload(mut c: Conn, req: Msg, payload: str) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if req.reply.len() == 0 {
+        return
+    }
+    let pb: [u8] = payload
+    match try { Conn.publish(mut c, req.reply.clone(), pb)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match try { Conn.flush_pending(mut c)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn micro_reply_error(
+    mut c: Conn,
+    req: Msg,
+    code: str,
+    error_text: str,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if req.reply.len() == 0 {
+        return
+    }
+    let h = Headers.new()
+    h.set(MICRO_ERROR_HEADER, error_text.clone())
+    h.set(MICRO_ERROR_CODE_HEADER, code.clone())
+    let no_payload: Vec<u8> = []
+    let om = OutgoingMsg { subject: req.reply.clone(), reply: "", headers: h, payload: no_payload }
+    match try { Conn.publish_msg(mut c, move om)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    match try { Conn.flush_pending(mut c)? } {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Handles a discovery control request (`$SRV.PING`, `$SRV.INFO`, `$SRV.STATS`).
+pub fn micro_handle_control(
+    mut c: Conn,
+    svc: MicroService,
+    req: Msg,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if req.reply.len() == 0 {
+        return
+    }
+    let prefix_ping = micro_target_subject("PING", "", "")
+    let prefix_info = micro_target_subject("INFO", "", "")
+    let prefix_stats = micro_target_subject("STATS", "", "")
+    if req.subject == prefix_ping || req.subject.starts_with("${prefix_ping}.") {
+        micro_reply_payload(mut c, req, svc.ping_json())?
+    } else if req.subject == prefix_info || req.subject.starts_with("${prefix_info}.") {
+        micro_reply_payload(mut c, req, svc.info_json())?
+    } else if req.subject == prefix_stats || req.subject.starts_with("${prefix_stats}.") {
+        micro_reply_payload(mut c, req, svc.stats_json())?
+    } else {
+        micro_reply_error(mut c, req, "400", "unsupported micro control subject")?
+    }
+}
+
+pub fn MicroServer.record_request(
+    mut srv: MicroServer,
+    endpoint_name: str,
+    elapsed_ns: u64,
+    error_text: str,
+) -> () fails { Error } {
+    srv.svc.record_request(endpoint_name, elapsed_ns, error_text)?
+}
+
+pub fn MicroServer.respond(
+    mut srv: MicroServer,
+    mut c: Conn,
+    endpoint_name: str,
+    req: Msg,
+    elapsed_ns: u64,
+    payload: str,
+    error_text: str,
+) -> () needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if error_text.len() > 0 {
+        srv.svc.record_request(endpoint_name, elapsed_ns, error_text.clone())?
+        micro_reply_error(mut c, req, "500", error_text)?
+    } else {
+        srv.svc.record_request(endpoint_name, elapsed_ns, "")?
+        micro_reply_payload(mut c, req, payload)?
+    }
+}
+
+priv fn micro_next_control(srv: MicroServer) -> Option<Msg> {
+    match srv.p_root.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.p_name.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.p_id.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.i_root.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.i_name.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.i_id.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.s_root.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.s_name.try_next() { .Some(m) => return .Some(m), .None => () }
+    match srv.s_id.try_next() { .Some(m) => return .Some(m), .None => () }
+    .None
+}
+
+/// Processes one discovery request. Returns false when `timeout_ms` elapses with none.
+pub fn MicroServer.serve_one(
+    mut srv: MicroServer,
+    mut c: Conn,
+    timeout_ms: u64,
+) -> bool needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000))
+    while true {
+        match micro_next_control(srv) {
+            .Some(m) => {
+                micro_handle_control(mut c, srv.svc.clone(), m)?
+                return true
+            }
+            .None => (),
+        }
+        let now = std.sys.Clock.now()
+        if timeout_ms == 0 || now >= deadline {
+            return false
+        }
+        let rem = deadline - now
+        let n = Conn.poll(mut c, .Some(rem))?
+        if n == 0 {
+            return false
+        }
+    }
+    false
+}
+
+pub fn MicroServer.close(move srv: MicroServer) {
+    let MicroServer { p_root, p_name, p_id, i_root, i_name, i_id, s_root, s_name, s_id, .. } = move srv
+    Sub.close(move p_root)
+    Sub.close(move p_name)
+    Sub.close(move p_id)
+    Sub.close(move i_root)
+    Sub.close(move i_name)
+    Sub.close(move i_id)
+    Sub.close(move s_root)
+    Sub.close(move s_name)
+    Sub.close(move s_id)
+}
+
+/// Sends a PING/INFO/STATS request and collects all replies until `timeout_ms`.
+pub fn micro_discover(
+    mut c: Conn,
+    verb: str,
+    service: str,
+    id: str,
+    timeout_ms: u64,
+) -> Vec<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = micro_target_subject(verb, service, id)
+    let base = Conn.next_inbox(mut c)?
+    let inbox = "${base}.srv"
+    let sub = Conn.subscribe_with(mut c, inbox.clone(), "", 0, 256)?
+    let out: Vec<str> = []
+    let r: Result<(), Error> = try {
+        let no_payload: Vec<u8> = []
+        let om = OutgoingMsg { subject: subject.clone(), reply: inbox.clone(), headers: Headers.new(), payload: no_payload }
+        match try { Conn.publish_msg(mut c, move om)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        match try { Conn.flush_pending(mut c)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000))
+        while true {
+            let nres: Result<Msg, Error> = try { Sub.next_timeout(mut sub, mut c, 150_000_000)? }
+            match move nres {
+                .Ok(m) => {
+                    out.push(std.text.from_utf8_lossy(m.payload.view_of()))
+                    let now = std.sys.Clock.now()
+                    if now >= deadline {
+                        break
+                    }
+                }
+                .Err(Error.Timeout(_)) => {
+                    if std.sys.Clock.now() >= deadline {
+                        break
+                    }
+                }
+                .Err(e) => fail e,
+            }
+        }
+        ()
+    }
+    Sub.close(move sub)
+    match r {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn micro_discover_first(
+    mut c: Conn,
+    verb: str,
+    service: str,
+    id: str,
+    timeout_ms: u64,
+) -> Option<str> needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let subject = micro_target_subject(verb, service, id)
+    let base = Conn.next_inbox(mut c)?
+    let inbox = "${base}.srv"
+    let sub = Conn.subscribe_with(mut c, inbox.clone(), "", 0, 64)?
+    let out: Option<str> = .None
+    let r: Result<(), Error> = try {
+        let no_payload: Vec<u8> = []
+        let om = OutgoingMsg { subject: subject.clone(), reply: inbox.clone(), headers: Headers.new(), payload: no_payload }
+        match try { Conn.publish_msg(mut c, move om)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        match try { Conn.flush_pending(mut c)? } {
+            .Ok(_) => (),
+            .Err(e) => fail e,
+        }
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000))
+        while true {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let rem = deadline - now
+            let nres: Result<Msg, Error> = try { Sub.next_timeout(mut sub, mut c, rem)? }
+            match move nres {
+                .Ok(m) => {
+                    out = .Some(std.text.from_utf8_lossy(m.payload.view_of()))
+                    break
+                }
+                .Err(Error.Timeout(_)) => break,
+                .Err(e) => fail e,
+            }
+        }
+        ()
+    }
+    Sub.close(move sub)
+    match r {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn micro_ping(
+    mut c: Conn,
+    service: str,
+    id: str,
+    timeout_ms: u64,
+) -> MicroPingResponse needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let reply = micro_discover_first(mut c, "PING", service, id, timeout_ms)?
+    let body = match reply {
+        .Some(v) => v,
+        .None => fail Error.NoResponders,
+    }
+    match try { std.json.decode<MicroPingResponse>(body)? } {
+        .Ok(p) => p,
+        .Err(e) => fail Error.Js("invalid micro ping response: ${std.text.show(e)}"),
+    }
+}
+
+pub fn micro_info(
+    mut c: Conn,
+    service: str,
+    id: str,
+    timeout_ms: u64,
+) -> MicroInfoResponse needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let reply = micro_discover_first(mut c, "INFO", service, id, timeout_ms)?
+    let body = match reply {
+        .Some(v) => v,
+        .None => fail Error.NoResponders,
+    }
+    match try { std.json.decode<MicroInfoResponse>(body)? } {
+        .Ok(p) => p,
+        .Err(e) => fail Error.Js("invalid micro info response: ${std.text.show(e)}"),
+    }
+}
+
+pub fn micro_stats(
+    mut c: Conn,
+    service: str,
+    id: str,
+    timeout_ms: u64,
+) -> MicroStatsResponse needs { crypto.Crypto, tls.Tls, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let reply = micro_discover_first(mut c, "STATS", service, id, timeout_ms)?
+    let body = match reply {
+        .Some(v) => v,
+        .None => fail Error.NoResponders,
+    }
+    match try { std.json.decode<MicroStatsResponse>(body)? } {
+        .Ok(p) => p,
+        .Err(e) => fail Error.Js("invalid micro stats response: ${std.text.show(e)}"),
+    }
+}
