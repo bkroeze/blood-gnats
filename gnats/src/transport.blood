@@ -669,6 +669,9 @@ priv fn trans_wait_fd(
             }
         }
         if ready == 0 {
+            if std.sys.Poller.was_interrupted(poll) {
+                continue
+            }
             return false
         }
         for i in 0..events.len() {

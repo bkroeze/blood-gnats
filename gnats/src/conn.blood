@@ -147,13 +147,27 @@ priv fn parse_server_info(json: str) -> ServerInfo fails { Error } {
 }
 
 /// True when the poller reports readiness for `want_read` (or writability) before `deadline_ns`.
-/// Returns false on timeout.
+/// Returns false on timeout. Arms only the requested interest so a level-triggered poller
+/// does not wake immediately on the always-writable idle socket.
 priv fn wait_ready(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
+    fd: i32,
     want_read: bool,
     deadline_ns: u64,
 ) -> bool needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let interest = if want_read {
+        std.sys.Interest.of(.Readable)
+    } else {
+        std.sys.Interest.of(.Writable)
+    }
+    let mod_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: 1u64 }, interest)?
+    }
+    match move mod_res {
+        .Ok(_) => (),
+        .Err(err) => fail Error.Io(std.text.show(err)),
+    }
     while true {
         let timeout: Option<u64> = if deadline_ns == std.u64.MAX {
             .None
@@ -177,6 +191,9 @@ priv fn wait_ready(
             .None => continue,
         }
         if ready == 0 {
+            if std.sys.Poller.was_interrupted(poll) {
+                continue
+            }
             return false
         }
         for i in 0..events.len() {
@@ -215,7 +232,7 @@ priv fn drain_transport(mut c: Conn, deadline_ns: u64) needs { tls.Tls, std.sys.
         match Transport.try_flush(mut c.transport)? {
             .Done => return,
             .Pending => {
-                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                if !wait_ready(mut c.poll, mut c.events, c.transport.raw_fd(), false, deadline_ns)? {
                     fail Error.Timeout("transport flush timed out")
                 }
             }
@@ -230,7 +247,7 @@ priv fn read_some_raw(mut c: Conn, deadline_ns: u64) -> ReadOutcome needs { tls.
             .Eof => return .Eof,
             .Interrupted => (),
             .WouldBlock => {
-                if !wait_ready(mut c.poll, mut c.events, true, deadline_ns)? {
+                if !wait_ready(mut c.poll, mut c.events, c.transport.raw_fd(), true, deadline_ns)? {
                     return .Timeout
                 }
             }
@@ -253,7 +270,7 @@ priv fn write_pending_raw(mut c: Conn, deadline_ns: u64) needs { tls.Tls, std.sy
             .Wrote(n) => c.tx_pos = c.tx_pos + n,
             .Interrupted => (),
             .WouldBlock => {
-                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                if !wait_ready(mut c.poll, mut c.events, c.transport.raw_fd(), false, deadline_ns)? {
                     fail Error.Timeout("write timed out")
                 }
             }
@@ -275,7 +292,7 @@ priv fn write_buffer_raw(mut c: Conn, mut buf: std.bytes.Bytes, deadline_ns: u64
             .Wrote(n) => pos = pos + n,
             .Interrupted => (),
             .WouldBlock => {
-                if !wait_ready(mut c.poll, mut c.events, false, deadline_ns)? {
+                if !wait_ready(mut c.poll, mut c.events, c.transport.raw_fd(), false, deadline_ns)? {
                     fail Error.Timeout("write timed out")
                 }
             }
@@ -349,7 +366,7 @@ priv fn conn_reconnect(mut c: Conn) needs { crypto.Crypto, tls.Tls, std.sys.Cloc
                         mut c.poll,
                         new_fd,
                         std.sys.Token { raw: 1 },
-                        std.sys.Interest.of(.Readable).with(.Writable),
+                        std.sys.Interest.of(.Readable),
                     )?
                 }
                 match move reg {
@@ -721,7 +738,7 @@ pub fn connect(
             mut poll,
             transport.raw_fd(),
             std.sys.Token { raw: 1 },
-            std.sys.Interest.of(.Readable).with(.Writable),
+            std.sys.Interest.of(.Readable),
         )?
     }
     if reg is .Err(err) {
