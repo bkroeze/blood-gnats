@@ -9,7 +9,7 @@
 
 `gnats` is a NATS client library, command-line client, and Go-`nats.go` comparison suite written in [Blood](https://github.com/blood-lang/blood) (`0.0.28`). It targets practical feature parity with `nats.go` for core NATS, JetStream, Key-Value, Object Store, and NATS Micro, with Blood-idiomatic linear resource ownership, explicit capabilities, and zero-allocation hot paths.
 
-**Status:** Waves 1–5 implemented; Group 1 (core/transport/benchmark/workspace hardening) and Group 2 (JetStream/KV/Object Store/Micro hardening) complete. `97/97` workspace tests pass against live `nats-server` processes, `blood check` is clean, and `blood lint` reports `0 lint findings`.
+**Status:** Waves 1–5 implemented; Group 1 (core/transport/benchmark/workspace hardening) and Group 2 (JetStream/KV/Object Store/Micro hardening) complete. The 102 workspace tests include unit tests, scripted connection tests (`blood test gnats -k scripted`, no server required), and live `nats-server` interoperability tests.
 
 ## Workspace Layout
 

@@ -123,7 +123,7 @@ Each linear `Sub` has a bounded message channel. `Sub.next(mut s, mut c)?` and `
 
 - **Unit & Property Tests (`verify`):** Arbitrary TCP chunking (1-byte, random splits) through the wire parser, malformed frame rejection, header round-trips, subject wildcard matrix, NUID uniqueness & monotonicity.
 - **Allocation Budget Tests:** `@budget(max_heap_allocs: 0)` wrappers for parser, encoder, NUID, and subject matching.
-- **Deterministic Simulation Tests:** Using `std.tasks.Tasks.Deterministic` + `SimClock` + mock `Transport` to deterministically test reconnect backoff/jitter, pending buffer flush on reconnect, PING/PONG stale disconnect, slow-consumer drops, and graceful drain ordering.
+- **Deterministic connection tests:** `blood test gnats -k scripted` runs without `nats-server`. `gnats/src/scripted_tests.blood` drives the caller-operated connection with a scripted `std.sys.Net`, `Clock.Test` and `Poll.Test`. It checks exact reconnect delays (fixed base plus attempt-derived jitter, not exponential backoff or a configurable seed), replay after a short write and reset, unanswered PINGs, drops at the subscription channel capacity, and drain ordering with an in-flight message.
 - **Live Integration Tests:** Spawning ephemeral `nats-server -p 0 -js` processes per test suite to verify real wire interoperability for Core NATS, Auth/TLS/WS, JetStream, KV, Object Store, and Micro.
 
 ---

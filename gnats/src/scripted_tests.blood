@@ -1,0 +1,272 @@
+namespace gnats
+
+// One script per provide. Synthetic descriptor numbers never reach the OS.
+priv enum WireStep {
+    Read(str),
+    Silent,
+    Eof,
+    Short(u64),
+    Reset,
+}
+
+priv struct WireState {
+    steps: Vec<WireStep>,
+    pos: u64,
+    sent: std.bytes.Bytes,
+    dials: Vec<u64>,
+}
+
+priv service Wire {
+    fn script(move steps: Vec<WireStep>)
+    fn take() -> std.bytes.Bytes
+    fn dial_time(index: u64) -> u64
+    fn finished() -> bool
+}
+
+priv layer ScriptedNet: std.sys.Net, Wire needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<WireState>> = std.sync.Shared.new_mutex<WireState>(WireState {
+        steps: [], pos: 0, sent: std.bytes.Bytes.new(), dials: [],
+    })
+    fn script(move steps: Vec<WireStep>) {
+        std.sync.Shared.with_mutex<WireState, ()>(state, |mut w: WireState| {
+            assert w.pos == w.steps.len()
+            w.steps = steps.clone()
+            w.pos = 0
+        })
+    }
+    fn take() -> std.bytes.Bytes {
+        std.sync.Shared.with_mutex<WireState, std.bytes.Bytes>(state, |mut w: WireState| -> std.bytes.Bytes {
+            std.mem.replace(mut w.sent, std.bytes.Bytes.new())
+        })
+    }
+    fn dial_time(index: u64) -> u64 {
+        std.sync.Shared.with_mutex<WireState, u64>(state, |mut w: WireState| -> u64 { w.dials[index] })
+    }
+    fn finished() -> bool {
+        std.sync.Shared.with_mutex<WireState, bool>(state, |mut w: WireState| -> bool { w.pos == w.steps.len() })
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd {
+        let now = std.sys.Clock.now()
+        let id = std.sync.Shared.with_mutex<WireState, u64>(state, |mut w: WireState| -> u64 {
+            w.dials.push(now)
+            w.dials.len()
+        })
+        std.os.from_raw(1000 + id.to_i32())
+    }
+    fn close(move fd: std.os.Fd) {
+        assert std.os.into_raw(move fd) > 1000
+    }
+    fn set_nonblocking(_fd: std.os.Fd, on: bool) { assert on }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sync.Shared.with_mutex<WireState, u64>(state, |mut w: WireState| -> u64 {
+            let size = tx.len() - from
+            if w.pos < w.steps.len() {
+                match w.steps[w.pos] {
+                    .Short(limit) => {
+                        assert limit > 0 && limit < size
+                        size = limit
+                        w.pos = w.pos + 1
+                    }
+                    .Reset => {
+                        w.pos = w.pos + 1
+                        return 0
+                    }
+                    _ => (),
+                }
+            }
+            w.sent.push_bytes(tx.view_of()[from..from + size])
+            size
+        })
+        if n == 0 { fail std.sys.io_of(std.os.ECONNRESET, "script") }
+        n
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let step = std.sync.Shared.with_mutex<WireState, WireStep>(state, |mut w: WireState| -> WireStep {
+            assert w.pos < w.steps.len()
+            let i = w.pos
+            w.pos = i + 1
+            w.steps[i].clone()
+        })
+        match step {
+            .Read(text) => {
+                assert text.len() <= max_bytes
+                into.push_str(text)
+                text.len()
+            }
+            .Silent => fail std.sys.io_of(std.os.EAGAIN, "script"),
+            .Eof => 0,
+            _ => fail std.sys.io_of(std.os.EINVAL, "expected write"),
+        }
+    }
+
+    // Reject every operation outside the TCP client surface.
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected socket")
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected listen")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected accept")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected accept_nonblocking")
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected connect_start")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected connect_finish")
+    }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected local_port")
+    }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected send")
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected send_vectored2")
+    }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected try_sendfile_os")
+    }
+    fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> {
+        .None
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected readable")
+    }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected shutdown_write")
+    }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected bind")
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected send_to")
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected recv_from")
+    }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected local_addrs")
+    }
+    fn join_multicast_v4(_fd: std.os.Fd, _multiaddr: std.sys.Ipv4Addr, _interface: std.sys.Ipv4Addr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected join_multicast_v4")
+    }
+    fn set_mark(_fd: std.os.Fd, _mark: u32) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected set_mark")
+    }
+    fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected set_broadcast")
+    }
+    fn set_v6_only(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected set_v6_only")
+    }
+    fn connect_fd(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EINVAL, "unexpected connect_fd")
+    }
+}
+
+priv layer WireTest = { ScriptedNet, std.sys.Clock.Test, std.sys.Poll.Test, std.sys.Random.Fixed,
+    std.sys.SystemFs, std.sys.Dns.Live, std.sys.TlsRoots.Live, crypto.Unaudited, tls.Unaudited }
+
+priv fn greeting() needs { Wire } {
+    Wire.script([.Read("INFO {}\r\n"), .Read("PONG\r\n")])
+}
+
+test "scripted reconnect sleeps before each dial" {
+    provide { WireTest } {
+        greeting()
+        let opts = Options.default().with_reconnect_wait_ms(100).with_max_reconnect(3)
+        let c = connect(test_url(4222), opts)?
+        defer Conn.close(move c)
+        Wire.script([.Eof, .Eof, .Eof, .Read("INFO {}\r\n"), .Read("PONG\r\n")])
+        let _ = Conn.poll(mut c, .Some(0))?
+        assert Conn.reconnects(c) == 1
+        // Stafford Mix13 reference vectors modulo 26: golden ratio -> 9,
+        // UINT64_MAX -> 19 (the attempt product saturates from attempt two).
+        assert Wire.dial_time(1) == 109_000_000
+        assert Wire.dial_time(2) == 228_000_000
+        assert Wire.dial_time(3) == 347_000_000
+    }
+}
+
+test "scripted unanswered PING crosses stale threshold" {
+    provide { WireTest } {
+        greeting()
+        let opts = Options.default().with_ping_interval_ms(10)
+        opts.reconnect = false
+        opts.max_pings_out = 1
+        let c = connect(test_url(4222), opts)?
+        defer Conn.close(move c)
+        let _ = Wire.take()
+        Wire.script([.Silent, .Silent])
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        assert Conn.poll(mut c, .Some(0))? == 0
+        assert Wire.take() == b"PING\r\n"
+        std.sys.Clock.TestControl.advance(std.time.millis(10))
+        let result: Result<u64, Error> = try { Conn.poll(mut c, .Some(0))? }
+        assert result is .Err(.Closed)
+        assert Wire.take() == b"PING\r\n"
+        assert Wire.finished()
+    }
+}
+
+test "scripted flush replays whole publish after short write and reset" {
+    provide { WireTest } {
+        greeting()
+        let c = connect(test_url(4222), Options.default().with_max_reconnect(1))?
+        defer Conn.close(move c)
+        let handshake_bytes = Wire.take()
+        Wire.script([.Short(3), .Reset, .Read("INFO {}\r\n"), .Read("PONG\r\n"), .Read("PONG\r\n")])
+        Conn.publish(mut c, "x", b"a")?
+        Conn.flush(mut c)?
+        assert Conn.reconnects(c) == 1
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(b"PUB")
+        expected.push_bytes(handshake_bytes.view_of())
+        expected.push_bytes(b"PUB x 1\r\na\r\nPING\r\n")
+        assert Wire.take().to_str()? == expected.to_str()?
+        assert Wire.finished()
+    }
+}
+
+test "scripted slow consumer drops only overflow" {
+    provide { WireTest } {
+        greeting()
+        let c = connect(test_url(4222), Options.default().with_sub_channel_cap(1))?
+        defer Conn.close(move c)
+        let sub = Conn.subscribe(mut c, "x")?
+        defer Sub.release_local(move sub)
+        Wire.script([.Read("MSG x 2 1\r\na\r\nMSG x 2 1\r\nb\r\n")])
+        assert Conn.poll(mut c, .Some(0))? == 2
+        assert Conn.dropped_messages(c) == 1
+        assert Sub.try_next(sub).get()?.payload == b"a"
+        assert Sub.try_next(sub) is .None
+    }
+}
+
+test "scripted drain orders publish unsubscribe ping and in-flight delivery" {
+    provide { WireTest } {
+        greeting()
+        let c = connect(test_url(4222), Options.default())?
+        let sub = try {
+            errdefer Conn.close(move c)
+            let receiver = Conn.subscribe(mut c, "x")?
+            errdefer Sub.release_local(move receiver)
+            let _ = Wire.take()
+            Conn.publish(mut c, "x", b"a")?
+            receiver
+        } catch {
+            e => fail e,
+        }
+        defer Sub.release_local(move sub)
+        Wire.script([.Read("MSG x 2 1\r\na\r\n"), .Read("PONG\r\n")])
+        Conn.drain(move c)?
+        assert Wire.take() == b"PUB x 1\r\na\r\nUNSUB 2\r\nPING\r\n"
+        assert Wire.finished()
+        assert Sub.try_next(sub).get()?.payload == b"a"
+        assert Sub.is_closed(sub)
+    }
+}
