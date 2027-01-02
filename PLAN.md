@@ -36,10 +36,10 @@ blood-gnats/
 │       ├── nuid.blood       # 22-byte NUID generator
 │       ├── subject.blood    # Subject validation & wildcard matching (*, >)
 │       ├── options.blood    # Fluent connection options builder
-│       ├── transport.blood  # Swappable Transport service (TCP/Poll/Uring, TLS, WS)
+│       ├── transport.blood  # TCP, TLS upgrade, RFC 6455 WebSocket framing
 │       ├── auth.blood       # User/pass, token, NKey, JWT/.creds + Crypto service
-│       ├── conn.blood       # Linear Conn handle, I/O tasks, flusher, reconnect, drain
-│       ├── sub.blood        # Linear Sub handle, bounded Channel<Msg>, scoped handlers
+│       ├── conn.blood       # Caller-driven polling, buffered writes, reconnect, drain
+│       ├── sub.blood        # Linear Sub handle, bounded Channel<Msg>, receive loops
 │       ├── request.blood    # Inbox mux & request/reply router
 │       ├── js/              # JetStream: client, stream, consumer, msg, api
 │       ├── kv/              # Key-Value store over JetStream
@@ -65,39 +65,29 @@ Blood's package rules prohibit fetched libraries from providing host layers (lik
 
 ## 3. Blood-Idiomatic Concurrency & API Design
 
-### Resource Ownership & Structured Concurrency
-- **`Conn` is a linear handle:** Created via `gnats.connect(url, opts)` inside a `scope` or with an explicit lifecycle, and terminated cleanly via `Conn.drain(move c)` or `Conn.close(move c)`. No silent leaks or GC finalizers.
-- **Dedicated I/O Loop:** Each `Conn` runs reader and writer tasks (`std.tasks.Tasks`) communicating via lock-free atomics, a `std.sync.WaitFlag` (flush kick), and a mutex-guarded coalescing write `Bytes` buffer.
-- **Subscriptions are Channel-First + Scoped Handlers:**
-  - `let sub = conn.subscribe("foo.>")?` returns a linear `Sub` handle backed by a bounded `std.sync.Channel<Msg>` (configurable `PendingLimits` for slow-consumer detection).
-  - Pull style: `sub.next()` / `sub.next_timeout(dur)` / `sub.try_next()`.
-  - Scoped callback style: `sub.for_each { msg => ... }` (runs inside caller's scope, clean cancellation via `CancelToken`).
-  - Queue groups: `conn.queue_subscribe("jobs.*", "workers")?`.
-  - Auto-unsub & drain: `sub.auto_unsub(n)?`, `Sub.drain(move sub)?`, `Sub.unsubscribe(move sub)?`.
-- **Pluggable Services (Effects, no `dyn`):**
-  - `Transport` service abstracts raw TCP (`std.sys.Net` + `std.sys.Poll`, with optional Linux `std.sys.Uring` fast path), TLS, WebSocket, and deterministic in-memory mock transports for unit tests.
-  - `Crypto` service abstracts Ed25519 signing and SHA-256 hashing (pure-Blood default vs. `gnats.awslc`).
-  - `TlsConnector` service abstracts TLS 1.3 pure-Blood (`tls.io`) vs. `tls.awslc` (TLS 1.2/1.3 + mTLS).
+### Resource Ownership & Caller-Driven I/O
+
+**One driver at a time per connection.** `Conn` is linear. Two tasks cannot drive the same connection concurrently. The caller performs reads and writes; no background task advances the connection. Finish with `Conn.drain(move c)?` or `Conn.close(move c)`.
+
+`Transport` is a concrete linear handle over a TCP or TLS stream with optional RFC 6455 WebSocket framing. The connection manages readiness internally: it waits for `.Readable` when a receive would block and `.Writable` when a send or transport flush stalls. Callers pass a timeout to `Conn.poll`, not an interest mask.
+
+### Receiving Messages
+
+Each linear `Sub` has a bounded message channel. `Sub.next(mut s, mut c)?` and `Sub.next_timeout(mut s, mut c, timeout_ns)?` drive the connection while waiting. `s.try_next()` only checks the channel. To drive several subscriptions yourself:
+
+1. Drain queued messages with `s.try_next()` for each subscription. Stop waiting on closed subscriptions.
+2. When more input is needed, call `Conn.poll(mut c, .None)?` to wait indefinitely, `.Some(remaining_ns)` for a bounded wait, or `.Some(0u64)` to try a read without waiting for input.
+3. Read the channels again and repeat, respecting any deadline. Poll parses and dispatches frames itself and services PING/PONG. Its return value counts frames, not messages for a particular subscription; a control frame or another subscription's message can wake the loop.
 
 ---
 
-## 4. Performance & Zero-Allocation Architecture
+## 4. Performance & Buffering
 
-To match or beat `nats.go` on both throughput and tail latency:
-
-1. **Zero-Alloc Incremental Parser (`proto.blood`):**
-   - Operates directly on a reusable `std.bytes.Bytes` read buffer via `std.bytes.Reader` and SIMD CRLF/space scanning (`std.simd` `u8x32` on x86-64-v3).
-   - Handles arbitrary TCP frame splits cleanly without intermediate `str` allocations for command verbs, SIDs, or lengths.
-   - Enforced in CI/tests with `@budget(max_heap_allocs: 0)` wrapper tests on frame parse/encode hot paths.
-2. **Write Coalescing Flusher (`conn.blood`):**
-   - Publishers append directly into a reusable outbound `Bytes` buffer (matching `nats.go`'s `bw` batching) and signal the writer task via `WaitFlag` only on empty-to-non-empty transitions.
-   - Single `write` syscall flushes entire batches of `PUB`/`HPUB` frames, avoiding per-message syscall overhead.
-   - Swaps double-buffers (`pending` vs. `flushing`) under a brief lock so publishers never block on socket writes unless the outbound buffer reaches `max_pending`.
-3. **Hot-Path Allocation Discipline:**
-   - Pre-sized `Bytes` buffers (`Bytes.with_capacity`), `clear()` + reuse instead of reallocation.
-   - `std.sync.CachePadded<Atomic<u64>>` for hot counters (bytes/msgs in/out, pending counts).
-   - Subject/SID lookup tables keyed by integer SID (`Vec` or dense slab) rather than string hashing on every inbound `MSG`.
-4. **Build Flags for Benchmarks:**
+1. **Zero-allocation incremental parser (`proto.blood`):** Parse frames from the connection's reusable receive buffer. Incomplete frames stay buffered across reads. The allocation claim concerns parsing, not message delivery or header construction.
+2. **Batched writes (`conn.blood`):** `publish` and `publish_msg` append encoded `PUB` or `HPUB` frames to `c.tx`. A publish writes the batch inline when `auto_flush_bytes` is nonzero and the buffer reaches or exceeds that threshold. Zero disables this trigger.
+   - To send a smaller batch before waiting for a reply, call `Conn.flush_pending(mut c)?`. Polling can flush control traffic but is not a general publish flush. For a server round trip, `Conn.flush(mut c)?` appends PING, writes the batch and waits for PONG.
+   - The caller advances `tx_pos` across partial sends, retries interruptions and waits for writability up to the write deadline. After sending the batch it clears `tx` for reuse, resets the offset and drains the transport. A batch can take multiple writes.
+3. **Build Flags for Benchmarks:**
    - `blood build --opt 3 --lto thin` (with `BLOOD_CPU=native` for local comparisons and `x86-64-v3` for portable baselines; optional PGO measurement).
 
 ---
