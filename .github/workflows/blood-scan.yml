@@ -9,6 +9,55 @@ permissions:
   contents: read
 
 jobs:
+  gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      NATS_VERSION: 2.15.4
+      NATS_SHA256: f18e89a0646174fef4eae3ba9f6e8bec96f277657f089f1c2e6b51d3f37b9d85
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: linux-x64-${{ env.BLOOD_SHA256 }}-${{ env.NATS_SHA256 }}
+      - name: Install verified Linux x86-64 releases
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p downloads tools
+          blood="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          nats="nats-server-v$NATS_VERSION-linux-amd64.tar.gz"
+          if [[ ! -f downloads/$blood ]]; then
+            curl -fsSL --retry 3 -o "downloads/$blood" \
+              "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$blood"
+          fi
+          if [[ ! -f downloads/$nats ]]; then
+            curl -fsSL --retry 3 -o "downloads/$nats" \
+              "https://github.com/nats-io/nats-server/releases/download/v$NATS_VERSION/$nats"
+          fi
+          echo "$BLOOD_SHA256  downloads/$blood" | sha256sum -c -
+          echo "$NATS_SHA256  downloads/$nats" | sha256sum -c -
+          tar -xzf "downloads/$blood" -C tools
+          tar -xzf "downloads/$nats" -C tools --strip-components=1 "${nats%.tar.gz}/nats-server"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .blood/
+          key: blood-linux-x64-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', '**/*.blood') }}
+      - run: blood check --json
+      - name: Reject lint findings including advice
+        shell: bash
+        run: |
+          blood lint --no-color 2>&1 | tee "$RUNNER_TEMP/lint.log"
+          grep -Fxq 'ok: 0 lint findings' "$RUNNER_TEMP/lint.log"
+      - run: blood test
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+
   scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
